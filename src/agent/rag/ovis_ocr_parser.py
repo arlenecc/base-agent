@@ -248,8 +248,17 @@ def _load_onnx_model(model_dir: Path, tokenizer_path: str = ""):
             "OCR onnx tokenizer path recorded (%s) but ORT-GenAI loads tokenizer "
             "from the model dir; this field is unused", tokenizer_path.strip())
     model = og.Model(str(model_dir))
-    processor = og.Processor(str(model_dir))
     tokenizer = og.Tokenizer(str(model_dir))
+    # 0.18/0.19 用 og.Processor；0.20+ 改为 model.create_multimodal_processor()。
+    processor = None
+    if hasattr(og, "Processor"):
+        processor = og.Processor(str(model_dir))
+    elif hasattr(model, "create_multimodal_processor"):
+        processor = model.create_multimodal_processor()
+    if processor is None:
+        raise RuntimeError(
+            "当前 onnxruntime-genai 不提供多模态 Processor，"
+            "请升级到支持 MultiModalProcessor 的版本")
     return model, processor, tokenizer
 
 
@@ -321,7 +330,12 @@ from .cleaner import html_tables_to_markdown as _html_tables_to_markdown
 
 
 def _clean_vlm_output(text: str) -> str:
-    text = _html_tables_to_markdown(text or "")
+    # mlx-vlm 0.8+ 的 Ovis 输出会带 <think>...</think> 思考块；OCR 只保留正文。
+    text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", text or "",
+                  flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<think\b[^>]*>.*$", "", text,
+                  flags=re.DOTALL | re.IGNORECASE)
+    text = _html_tables_to_markdown(text)
     text = re.sub(r"</?(?:html|body|div|span|p)\b[^>]*>", "", text,
                   flags=re.IGNORECASE)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -419,6 +433,8 @@ def _onnx_ocr(model, processor_bundle, image_path: str) -> str:
             "安装：pip install onnxruntime-genai\n"
             f"原始错误: {type(e).__name__}: {e}"
         ) from e
+    if og_proc is None:
+        raise RuntimeError("ONNX 多模态 Processor 不可用")
     images = None
     try:
         images = og.Images.open(image_path)
@@ -429,12 +445,17 @@ def _onnx_ocr(model, processor_bundle, image_path: str) -> str:
     except TypeError:
         inputs = og_proc(_OG_OCR_PROMPT)
     params = og.GeneratorParams(model)
-    params.set_inputs(inputs)
     try:
         params.set_search_options(max_length=1024)
     except Exception:
         pass
-    generator = _og.Generator(model, params)
+    # 0.18/0.19：inputs 设在 GeneratorParams 上；0.20+：设在 Generator 上。
+    if hasattr(params, "set_inputs"):
+        params.set_inputs(inputs)
+        generator = og.Generator(model, params)
+    else:
+        generator = og.Generator(model, params)
+        generator.set_inputs(inputs)
     stream = og_tok.create_stream()
     chunks: List[str] = []
     while not generator.is_done():

@@ -502,7 +502,9 @@ class ValenMixerModel(DecisionModel):
                         key_prefix | (segments[None, :] == 0)
                         | (segments[None, :] == segments[:, None]))
                     batch_ids.append(ids)
-                    masks.append(visible[None, None])
+                    # 每项先留成 [1,S,S]，stack 后是 [B,1,S,S]；不能再多一维，
+                    # mlx-vlm 0.8+ 的 SDPA 只接受 rank<=4 的 mask。
+                    masks.append(visible[None])
                     metas.append(meta)
                 mask = mx.array(np.stack(masks))
 

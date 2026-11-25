@@ -141,6 +141,10 @@ class LocalVLMClient:
             image=images if images else None,
             max_tokens=self._max_tokens, temperature=self._temperature,
         )
+        # mlx-vlm 0.8+ 返回 GenerationResult（.text）；0.7 及以前返回 str/list。
+        text = getattr(out, "text", None)
+        if text is not None:
+            return str(text)
         if isinstance(out, (list, tuple)):
             return "".join(str(x) for x in out)
         return str(out)

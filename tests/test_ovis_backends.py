@@ -216,8 +216,99 @@ def test_vlm_ocr_onnx_missing_package_returns_none(monkeypatch):
     assert ovis._vlm_ocr("/tmp/x.png") is None
 
 
-def test_gguf_load_missing_mmproj_gives_clear_error(isolated):
+def test_onnx_load_uses_multimodal_processor_on_new_api(monkeypatch, tmp_path):
+    """0.20+ 移除了 og.Processor，改用 model.create_multimodal_processor()。"""
+
+    class FakeModel:
+        def __init__(self, path):
+            self.path = path
+
+        def create_multimodal_processor(self):
+            return "PROC"
+
+    fake = types.ModuleType("onnxruntime_genai")
+    fake.Model = FakeModel
+    fake.Tokenizer = lambda path: "TOK"
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", fake)
+
+    model, processor, tokenizer = ovis._load_onnx_model(tmp_path)
+    assert processor == "PROC"
+    assert tokenizer == "TOK"
+
+
+def test_onnx_ocr_sets_inputs_on_generator_on_new_api(monkeypatch):
+    """0.20+ 把 inputs 从 GeneratorParams 移到 Generator.set_inputs。"""
+
+    class FakeStream:
+        def decode(self, token_id):
+            return f"<{token_id}>"
+
+    class FakeTokenizer:
+        def create_stream(self):
+            return FakeStream()
+
+    class FakeImages:
+        @staticmethod
+        def open(path):
+            return "IMG"
+
+    class FakeParams:
+        def __init__(self, model):
+            self.search = None
+
+        def set_search_options(self, **kwargs):
+            self.search = kwargs
+
+    class FakeGenerator:
+        def __init__(self, model, params):
+            self.inputs = None
+            self.done = False
+
+        def set_inputs(self, inputs):
+            self.inputs = inputs
+
+        def is_done(self):
+            return self.done
+
+        def compute_logits(self):
+            pass
+
+        def generate_next_token(self):
+            self.done = True
+
+        def get_next_tokens(self):
+            return [1, 2, 3]
+
+    fake = types.ModuleType("onnxruntime_genai")
+    fake.Images = FakeImages
+    fake.GeneratorParams = FakeParams
+    fake.Generator = FakeGenerator
+    monkeypatch.setitem(sys.modules, "onnxruntime_genai", fake)
+
+    captured = {}
+
+    def fake_proc(prompt, images=None):
+        captured["images"] = images
+        return "INPUTS"
+
+    out = ovis._onnx_ocr(object(), (fake_proc, FakeTokenizer()), "/tmp/x.png")
+    assert out == "<1><2><3>"
+    assert captured["images"] == "IMG"
+
+
+def test_gguf_load_without_mmproj_falls_back_to_text(monkeypatch, isolated):
     isolated("g4", ["main.gguf"])
     d = ovis.resolve_model_dir("gguf")
-    with pytest.raises(FileNotFoundError, match="mmproj"):
-        ovis._load_gguf_model(d)
+    calls = {}
+
+    class FakeLlama:
+        def __init__(self, **kwargs):
+            calls.update(kwargs)
+
+    fake = types.ModuleType("llama_cpp")
+    fake.Llama = FakeLlama
+    monkeypatch.setitem(sys.modules, "llama_cpp", fake)
+
+    ovis._load_gguf_model(d)
+    assert calls.get("model_path")
+    assert "chat_handler" not in calls
