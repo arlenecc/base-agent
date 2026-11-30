@@ -269,6 +269,18 @@ def _schedule_stream_restore(buffers: tuple, delay: float = _LEAK_RESTORE_DELAY)
     _restore_streams_immediately(buffers)
 
 
+def _log_partial(workspace: str, partial: str, reason: str) -> str:
+    """超时/取消时把部分输出落盘，返回可回查的 log_id 提示。"""
+    try:
+        from .output_processor import make_log_id, write_full_log
+        log_id = make_log_id(f"<code_run> ({reason})", partial, "")
+        path = write_full_log(workspace, log_id, f"<code_run> ({reason})",
+                              partial, reason, -1, 0.0, kind="code")
+        return f"\n[partial log_id={log_id} → {path}]" if path else ""
+    except Exception:
+        return ""
+
+
 class CodeRunTool(Tool):
     name = "code_run"
     description = (
@@ -332,6 +344,7 @@ class CodeRunTool(Tool):
         except (TypeError, ValueError):
             timeout = float(_DEFAULT_TIMEOUT)
         timeout = max(_MIN_TIMEOUT, min(timeout, _MAX_TIMEOUT))
+        t_start = time.perf_counter()
 
         ws = os.path.realpath(self.config.workspace)
         _real_open = _b.open
@@ -459,9 +472,11 @@ class CodeRunTool(Tool):
             _close_buffers()
             # 泄漏线程仍在跑：延迟恢复全局流，让它撞 ValueError 退出。
             _schedule_stream_restore((out, err))
-            msg = "用户取消了对话，代码执行被中断"
+            msg = "用户取消了对话，代码执行被中断（killed）"
+            log_note = _log_partial(ws, partial, "cancelled")
             if partial.strip():
                 msg += f"\n[取消前已产生的输出]\n{partial[-3000:]}"
+            msg += log_note
             return ToolResult(False, error=msg)
 
         if not result["done"]:
@@ -491,10 +506,12 @@ class CodeRunTool(Tool):
                     "Stuck threads are cleaned up on process exit.",
                     leaked_count,
                 )
-            msg = f"Code execution timed out after {timeout:.0f}s"
+            msg = f"Code execution timed out after {timeout:.0f}s（timeout/killed，非代码逻辑错误）"
+            log_note = _log_partial(ws, partial, "timeout")
             if partial.strip():
                 tail = partial[-3000:]
                 msg += f"\n[超时前已产生的输出]\n{tail}"
+            msg += log_note
             return ToolResult(False, error=msg)
 
         # Worker completed within timeout — check if the thread we just
@@ -515,13 +532,26 @@ class CodeRunTool(Tool):
             # 只给裸字符串，模型看不到出错代码行，与其他异常类型不一致、难调试。
             tb = traceback.format_exception(type(exc), exc, exc.__traceback__)
             detail = "".join(tb)
+            # 全量落盘 + log_id（异常详情也入日志，可按需回查）
+            from .output_processor import (
+                make_log_id, write_full_log, condense_traceback)
+            log_id = make_log_id("<code_run>", "", detail)
+            log_path = write_full_log(
+                ws, log_id, "<code_run> (exception)", "", detail, 1,
+                max(0.0, time.perf_counter() - t_start), kind="code")
+            suffix = f"\n[traceback log_id={log_id} → {log_path}]" if log_path else ""
+            # 进上下文的栈做库帧折叠（全量栈已在日志里，可按需回查）
+            shown = condense_traceback(detail)
             if isinstance(exc, (PermissionError, SystemExit)):
-                # 护栏/退出类异常消息本身就是结论，放最前面再附栈。
-                return ToolResult(False, error=f"{exc}\n{detail}")
-            return ToolResult(False, error=detail)
+                return ToolResult(False, error=f"{exc}\n{shown}{suffix}")
+            return ToolResult(False, error=shown + suffix)
 
         output = out.getvalue()
-        if err.getvalue():
-            output += ("\n" if output else "") + "[stderr]\n" + err.getvalue()
-        return ToolResult(True, output=output or "(no output)")
+        err_text = err.getvalue()
+        # 输出后处理：全量落盘 + 分类压缩 + 结构化返回
+        from .output_processor import process_output, render_for_model
+        meta = process_output(
+            ws, "<code_run>", output, err_text, 0,
+            max(0.0, time.perf_counter() - t_start), kind="code")
+        return ToolResult(True, output=render_for_model(meta))
 

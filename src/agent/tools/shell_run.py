@@ -110,44 +110,48 @@ class ShellRunTool(Tool):
         timeout = max(_MIN_TIMEOUT, min(timeout, _MAX_TIMEOUT))
 
         ws = os.path.abspath(self.config.workspace)
+        t0 = time.perf_counter()
         try:
-            returncode, out, err, timed_out, cancelled = _run_capture(
+            (returncode, out, err, timed_out, cancelled,
+             readers_drained) = _run_capture(
                 command, cwd=ws, timeout=timeout,
                 should_cancel=self._cancel_checker(),
             )
         except Exception as e:
             return ToolResult(False, error=f"{type(e).__name__}: {e}")
+        elapsed = time.perf_counter() - t0
+
+        # 输出后处理：全量落盘 + 分类压缩 + 结构化返回（不影响退出语义）
+        from .output_processor import process_output, render_for_model, render_error
+        meta = process_output(
+            ws, command, out, err,
+            -1 if timed_out else (-2 if cancelled else returncode),
+            elapsed, kind="shell")
+        if not readers_drained:
+            meta["hint"] += "；警告：子进程仍持有管道，输出可能不完整"
+        rendered = render_for_model(meta)
 
         if cancelled:
             return ToolResult(
                 False,
                 error="用户取消了对话，命令被中断",
-                output=_combine(out, err),
+                output=rendered,
             )
 
         if timed_out:
             return ToolResult(
                 False,
                 error=f"Command timed out after {timeout:.0f}s: {command[:200]}",
-                output=_combine(out, err),
+                output=rendered,
             )
 
-        # Combine stdout and stderr so the model sees everything.
-        output = _combine(out, err)
-
         if returncode == 0:
-            return ToolResult(True, output=output or "(no output)")
-        # Non-zero exit: report as failure but still include output so the
-        # model can diagnose what went wrong.
-        # returncode 为 None = 连 SIGKILL 都没能回收（极端情况），别给模型
-        # 一个无法解读的 "Exit code None"。
-        detail = f"Exit code {returncode}" if returncode is not None else \
-            "进程未能被回收（可能仍在运行或被信号终止）"
-        return ToolResult(
-            False,
-            output=output,
-            error=detail,
-        )
+            return ToolResult(True, output=rendered)
+        # returncode 为 None = 进程未能回收；显式告知，避免模型误判。
+        detail = render_error(meta)
+        if returncode is None:
+            detail = "进程未能被回收（可能仍在运行或被信号终止）；" + detail
+        return ToolResult(False, output=rendered, error=detail)
 
 
 def _combine(out: str, err: str) -> str:
@@ -337,7 +341,7 @@ def _run_capture(command: str, cwd: str, timeout: float,
                  should_cancel=None):
     """Run ``command`` in its own process group, capturing bounded output.
 
-    Returns ``(returncode, stdout, stderr, timed_out, cancelled)``.  On timeout
+    Returns ``(returncode, stdout, stderr, timed_out, cancelled, readers_drained)``.  On timeout
     the entire process group is killed (see :func:`_kill_process_group`) and
     whatever output was produced before the timeout is still returned so the
     model can see where it got stuck.  ``should_cancel``（UI「终止对话」）命中
@@ -406,14 +410,9 @@ def _run_capture(command: str, cwd: str, timeout: float,
         # Give the reader threads a moment to drain whatever is left in the pipes.
         out_done = t_out.join(timeout=2.0)
         err_done = t_err.join(timeout=2.0)
-        if not out_done or not err_done:
-            # reader 还没读完（孙进程仍持有管道写端）：命令尾部输出会进不了
-            # collector。旧实现静默丢弃——模型以为看到的是完整输出。明确标注。
-            note = "\n… [子进程仍在写入，输出可能不完整]"
-            if not out_done:
-                out.feed(note)
-            if not err_done:
-                err.feed(note)
+        # reader 是否干净退出（孙进程仍持有管道写端时可能未完成）；
+        # 通过返回值告知上层写进结构化 hint，避免污染 stdout 正文。
+        readers_drained = bool(out_done and err_done)
         # 只有 reader 真的结束了才关管道：孙进程仍持有管道写端时，reader 阻塞
         # 在 read() 里并占着 TextIOWrapper 的内部锁，此时 close()→flush() 会
         # **永久挂起**工具线程（旧实现无条件 close）。reader 活着就交给它自己
@@ -427,4 +426,5 @@ def _run_capture(command: str, cwd: str, timeout: float,
     finally:
         _unregister_proc(proc)
 
-    return proc.returncode, out.value(), err.value(), timed_out, cancelled
+    return (proc.returncode, out.value(), err.value(), timed_out, cancelled,
+            readers_drained)
