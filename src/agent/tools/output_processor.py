@@ -79,7 +79,13 @@ SUMMARY = re.compile(
     # 避免把普通英文正文 "ok line" 误判成摘要（会耗尽锚点预算挤掉真错误）。
     r"|^(ok|FAIL)\s+[\w./-]+[/.\w-]+\s+\d+(?:\.\d+)?[mµu]?s"
     r"|\b\d+ (passed|failed|skipped|warnings?|errors?)\b"
-    r"|^(BUILD SUCCESS|BUILD FAILURE|Finished|Done in|Compiled))", re.M)
+    r"|^(BUILD SUCCESS|BUILD FAILURE|Finished|Done in|Compiled)"
+    # 包管理器安装统计（exit=0 激进压缩时「装了多少包、耗时多少」必须留）：
+    # pip "Successfully installed a-1.0 b-2.0"、npm "added 120 packages in 3.2s"、
+    # pip 的 "Installing collected packages:" 头行。
+    r"|^Successfully installed\b"
+    r"|\badded \d+ packages? in \d+(?:\.\d+)?s\b"
+    r"|^Installing collected packages:)", re.M)
 # 强错误锚点：CRITICAL 去掉 warn 系。用于「UNKNOWN 命令该走数据型还是
 # 日志型」的路由决策——数据表的 status 列常有 "warn" 值，会被 CRITICAL 的
 # WARN\b(re.I) 误判成密集错误锚点，把表格逼进日志保守压缩（只留头尾 21 行，
@@ -122,6 +128,8 @@ _DEFAULT_BUDGET = 5200
 _NO_COMPRESS_THRESHOLD = 5000   # 总输出 ≤5000 字直接返回
 _HEAD_BUDGET = 1500             # extract_log 锚点预算里为头尾窗口预留的量
 _CONTEXT_LINES = 3
+# 常见终止信号（负退出码 → 名称），render_error 显式告知 killed/OOM。
+_SIGNAL_NAMES = {9: "SIGKILL", 15: "SIGTERM", 6: "SIGABRT", 11: "SIGSEGV", 8: "SIGFPE"}
 
 # 日志落盘锁（同一进程内多工具线程并发写同一文件）
 _LOG_LOCK = threading.Lock()
@@ -248,11 +256,16 @@ def extract_log(text: str, genre: str, exit_code: Optional[int],
     anchored_idx = {i for i, _ in anchored}
 
     hint_parts: List[str] = []
+    # stderr 区域（process_output 注入的 [stderr] 分隔行之后）
+    stderr_start = 0
+    if "[stderr]" in lines:
+        stderr_start = lines.index("[stderr]") + 1
 
     # 退出码驱动。注意：exit=0 不代表输出无错（命令可能 `|| true` 吞掉错误码），
     # 若检测到较密集的 CRITICAL 锚点则降级为保守模式，避免把错误压没。
     critical_count = sum(1 for ln in lines if CRITICAL.search(ln))
-    if exit_code == 0 and critical_count <= 2:
+    conservative = not (exit_code == 0 and critical_count <= 2)
+    if not conservative:
         # 成功：激进压缩——摘要行 + 锚点 + 头部窗口 + 最后几行。
         # 头部窗口必须保留：UNKNOWN/数据型命令输出（表格、列表）没有摘要行，
         # 只留尾部会把表头与前半结果整段丢掉（模型无法判断「开头是什么」）。
@@ -287,6 +300,11 @@ def extract_log(text: str, genre: str, exit_code: Optional[int],
                     if re.search(r"(FAILURES|FAILED|ERRORS|E\s+\S)", ln)}
         idxs = sorted(set(idxs) | fail_idx)
         hint_parts.append("pytest：保留 FAILURES/失败用例详情")
+    elif genre == "jest":
+        fail_idx = {i for i, ln in enumerate(lines)
+                    if re.search(r"(●|✕|Expected|Received|\bat \S+ \(|FAIL\b)", ln)}
+        idxs = sorted(set(idxs) | fail_idx)
+        hint_parts.append("jest：保留失败用例详情")
     elif genre in ("cargo", "compile", "gotest"):
         err_idx = {i for i, ln in enumerate(lines)
                    if re.search(r"(error\[E\d+\]|:\d+:\d+: error:|fatal error:)", ln, re.I)}
@@ -305,6 +323,28 @@ def extract_log(text: str, genre: str, exit_code: Optional[int],
         idxs = [i for i in idxs if i not in drop]
         hint_parts.append(f"折叠 {len(drop)} 行下载/进度噪声")
 
+    # 失败/吞码时 stderr 优先：需求要求「stderr 几乎全保留」。stderr 区域给
+    # ≤budget/2 的专项额度，从最新行往前补足（锚点行必保）。渲染时对非
+    # stderr 行按「预算 - 该额度」截停，保证 stderr 行按行序排在最后也不会
+    # 被前面的 stdout 头/锚点挤掉。
+    stderr_reserve = 0
+    if conservative and stderr_start and stderr_start < len(lines):
+        stderr_reserve = min(
+            budget // 2,
+            sum(len(lines[i]) + 1 for i in range(stderr_start, len(lines))))
+        keep = {i for i in idxs if i >= stderr_start}
+        used_s = sum(len(lines[i]) + 1 for i in keep)
+        for i in range(len(lines) - 1, stderr_start - 1, -1):
+            if i in keep:
+                continue
+            cost = len(lines[i]) + 1
+            if used_s + cost > stderr_reserve:
+                break   # 更新的行都放不下，更旧的更放不下
+            keep.add(i)
+            used_s += cost
+        idxs = sorted(set(idxs) | keep)
+        hint_parts.append(f"失败：stderr 优先保留 {len(keep)} 行（额度 ≤budget/2）")
+
     # 按预算组装（保留行号）
     rendered: List[str] = []
     used = 0
@@ -316,9 +356,14 @@ def extract_log(text: str, genre: str, exit_code: Optional[int],
         if i > last_i + 1:
             prefix = f"  … [省略 {i - last_i - 1} 行] …\n"
         ln = f"{i + 1:>5}: {lines[i]}"
+        is_err = bool(stderr_start) and i >= stderr_start
+        reserve = stderr_reserve if not is_err else 0
         cost = len(prefix) + len(ln) + 1
-        if used + cost > budget:
-            break
+        if used + cost > budget - reserve:
+            if not is_err or used + len(ln) + 1 > budget:
+                break
+            prefix = ""   # 预算只够裸行：去掉省略标记硬塞
+            cost = len(ln) + 1
         rendered.append(prefix + ln)
         used += cost
         last_i = i
@@ -477,34 +522,34 @@ def condense_traceback(tb: str, max_chars: int = 4000) -> str:
     return result
 
 
-def extract_effect(text: str, exit_code: Optional[int]) -> Tuple[str, str]:
+def extract_effect(text: str, stderr_text: str,
+                   exit_code: Optional[int]) -> Tuple[str, str]:
     """操作型：成功→确认（短输出顺带保留）；失败→全量 stderr。"""
     if exit_code == 0:
-        t = text.strip()
+        t = (text + (f"\n[stderr]\n{stderr_text}" if stderr_text else "")).strip()
         # 短输出（如 mkdir -v 列出创建项）是有效信息，不丢；
         # 长输出多为噪声，压成一行确认。
         if t and len(t) <= 200:
             return f"操作成功：{t}", "操作型：成功，保留短输出"
         return "操作成功（exit=0）", "操作型：成功，长输出折叠为确认行"
-    return text, "操作型：失败，保留全量 stderr"
+    # 失败：全量 stderr（stderr 为空才回退 stdout）。后续仍受 budget 兜底。
+    out = stderr_text.strip() or text.strip()
+    return out, "操作型：失败，保留全量 stderr"
 
 
 # ---------------------------------------------------------------------------
-# 4. 折叠去重（连续相同行 + 噪声行模板聚类）
+# 4. 折叠去重（连续相同行 + 模板聚类，Drain 风格简化版）
 # ---------------------------------------------------------------------------
 
-# 模板折叠只对「日志噪声」行生效：时间戳 / 日志级别 / 进度行。普通数据行
-# （表格、数值列、git 输出、包列表）即使模板相同（仅数字/路径不同）也绝不
-# 合并——两条不同数据被压成一条 ×2 是信息破坏（实测 git log 相同 message
-# 的 68 个不同 SHA 被折成 1 行、cat 文件的 22 个不同数字行被折成 1 行）。
-_NOISE_LINE_RE = re.compile(
-    r"^\s*(?:\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\s|"
-    r"(?:INFO|WARN|DEBUG|ERROR|TRACE|FATAL)\b|"
-    r"(?:Downloading|Collecting|%\|))", re.I)
 
+def fold_duplicates(lines: List[str], template: bool = True) -> Tuple[List[str], int]:
+    """连续相同行折叠为 ×N；模板相同（仅数字/路径/时间戳不同）的相邻行也折叠。
 
-def fold_duplicates(lines: List[str]) -> Tuple[List[str], int]:
-    """连续相同行折叠为 ×N；模板相同且为日志噪声行（时间戳/级别/进度）也折叠。"""
+    ``template=False`` 时只折叠**逐字节相同**的行——数据型输出（表格、数值、
+    git 输出）禁止模板折叠，否则两条不同数据会被压成一条 ×N（信息破坏）。
+    模板折叠对 CRITICAL 锚点行豁免：显著性错误行保持逐条可辨（哪一项失败
+    是诊断关键），仅对通过项/INFO 噪声/进度行生效。
+    """
     if not lines:
         return [], 0
     out: List[str] = []
@@ -513,13 +558,13 @@ def fold_duplicates(lines: List[str]) -> Tuple[List[str], int]:
     while i < len(lines):
         line = lines[i]
         tmpl = _TEMPLATE_RE.sub("<*>", line)
-        noise = _NOISE_LINE_RE.match(line) is not None
+        can_template = template and not CRITICAL.search(line)
         j = i + 1
         while j < len(lines):
             nxt = lines[j]
             if nxt == line:
                 j += 1
-            elif (noise and _NOISE_LINE_RE.match(nxt)
+            elif (can_template and not CRITICAL.search(nxt)
                   and _TEMPLATE_RE.sub("<*>", nxt) == tmpl):
                 j += 1
             else:
@@ -674,6 +719,7 @@ def process_output(
         "lines": {"total": total_lines},
         "hint": "",
         "dropped": False,
+        "elapsed": elapsed,
     }
 
     # 短输出直接返回（不压缩）。阈值同时受 budget 约束：调用方显式调小
@@ -699,15 +745,19 @@ def process_output(
     # 类型专用提取。内容特征优先于命令名：code_run 的大 JSON / 数据输出
     # 命令名是 <code_run>（UNKNOWN），必须按内容识别为 DATA 走数据提取器，
     # 否则整段单行 JSON 会被日志提取器丢成空串。
+    # allow_template：数据型正文禁止模板折叠（见 fold_duplicates 注释）。
+    allow_template = True
     if kind_cls == "DATA" or genre in ("json", "data"):
         body, hint = extract_data(combined, genre, budget)
+        allow_template = False
     elif kind_cls == "EFFECT":
-        body, hint = extract_effect(combined, exit_code)
+        body, hint = extract_effect(clean_out, clean_err, exit_code)
     elif kind_cls == "GIT_DATA":
         # GIT_DATA 优先完整保留；超预算时也按数据型 head/tail
         # （不做日志型激进抽取，避免误删 diff 内容）。
         body, hint = extract_data(combined, genre, budget)
         hint = "git 数据：" + hint
+        allow_template = False
     elif kind_cls == "UNKNOWN" and genre == "unknown":
         # 命令未知且内容不像日志（无时间戳/级别/测试/编译特征）：大概率是
         # 脚本打印的数据（表格/列表/数值）。无密集**强错误**信号时按数据型
@@ -719,6 +769,7 @@ def process_output(
         if exit_code == 0 and crit <= 3:
             body, hint = extract_data(combined, genre, budget)
             hint = "内容特征非日志，按数据型处理：" + hint
+            allow_template = False
         else:
             body, hint = extract_log(combined, genre, exit_code, budget)
     else:
@@ -726,7 +777,7 @@ def process_output(
 
     # 折叠去重（对提取结果再跑一遍）
     if len(body) > budget // 2:
-        folded, saved = fold_duplicates(body.splitlines())
+        folded, saved = fold_duplicates(body.splitlines(), template=allow_template)
         if saved > 0:
             body = "\n".join(folded)
             hint += f"；重复/噪声折叠 {saved} 行"
@@ -765,6 +816,9 @@ def process_output(
         "dropped": True,
         "hint": hint + (f"；全量日志 log_id={log_id}（{log_path}）" if log_path else ""),
     })
+    # 结构化返回的行数统计：total（原始）+ kept（进上下文的），让模型对
+    # 「看到了多少」有明确认知。
+    meta["lines"]["kept"] = len(body.splitlines())
     return meta
 
 
@@ -783,8 +837,11 @@ def render_for_model(meta: Dict[str, Any]) -> str:
     if stderr and not meta.get("compressed"):
         body = body + "\n[stderr]\n" + stderr
 
-    # 极简头部（一行）：状态 + 规模 + 回查 id
-    head = (f"[out] exit={exit_code} {lines}L id={log_id}"
+    # 极简头部（一行）：状态 + 耗时 + 规模 + 回查 id
+    elapsed = meta.get("elapsed")
+    head = (f"[out] exit={exit_code}"
+            + (f" {elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "")
+            + f" {lines}L id={log_id}"
             + (" 已压缩" if meta.get("compressed") else "") + "\n")
 
     # hint 只保留策略短语，去掉长路径（basename 已足够定位）
@@ -797,9 +854,19 @@ def render_for_model(meta: Dict[str, Any]) -> str:
 
 
 def render_error(meta: Dict[str, Any]) -> str:
-    """失败时的 error 字段（给内核回灌用），区分真实退出码/超时/取消。"""
+    """失败时的 error 字段（给内核回灌用），区分真实退出码/超时/取消/信号。
+
+    被信号杀死（-9 SIGKILL 等）必须显式告知：模型容易把「killed/OOM」
+    误判成代码逻辑错误，反复重试同一条命令。
+    """
     code = meta.get("exit_code")
-    label = (f"Exit code {code}" if code not in (-1, -2)
-             else ("命令超时（timeout/killed，非代码逻辑错误）" if code == -1
-                   else "用户取消（killed）"))
+    if code == -1:
+        label = "命令超时（timeout/killed，非代码逻辑错误）"
+    elif code == -2:
+        label = "用户取消（killed）"
+    elif isinstance(code, int) and code < 0:
+        sig = _SIGNAL_NAMES.get(-code, f"signal {-code}")
+        label = f"进程被信号终止（{sig}，可能 OOM/killed，非代码逻辑错误）"
+    else:
+        label = f"Exit code {code}"
     return f"{label}（log_id={meta.get('log_id')}，详情见输出）"

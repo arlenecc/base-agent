@@ -13,8 +13,8 @@ import pytest
 
 from agent.tools.output_processor import (
     classify_command, classify_genre, condense_traceback, extract_data,
-    extract_log, fallback_extract, fold_duplicates, normalize, process_output,
-    render_for_model,
+    extract_effect, extract_log, fallback_extract, fold_duplicates, normalize,
+    process_output, render_error, render_for_model,
 )
 
 
@@ -125,6 +125,59 @@ def test_extract_log_collapses_progress_lines():
     assert "Done" in body
 
 
+def test_extract_log_success_keeps_install_stats():
+    """需求：exit=0 激进压缩要保留「装了多少包、耗时多少」等统计行。"""
+    pip = "\n".join([
+        "Collecting foo", "Collecting bar",
+        "Downloading foo-1.0.tar.gz (10MB)",
+        "Installing collected packages: foo, bar",
+        "Successfully installed bar-2.0 foo-1.0",
+    ])
+    body, hint = extract_log(pip, "log", 0, 5200)
+    assert "Successfully installed bar-2.0 foo-1.0" in body
+    npm = "\n".join([
+        "npm warn deprecated x", "added 120 packages in 3.2s",
+    ])
+    body2, _ = extract_log(npm, "log", 0, 5200)
+    assert "added 120 packages in 3.2s" in body2
+
+
+def test_extract_log_failure_stderr_priority():
+    """需求：退出码非 0 时 stderr 几乎全保留（不被 stdout 头/锚点挤掉）。"""
+    stdout = "\n".join(f"build step {i} ..." for i in range(500))
+    stderr = "\n".join(f"ERROR: failed module {i}" for i in range(60))
+    combined = stdout + "\n[stderr]\n" + stderr
+    body, hint = extract_log(combined, "log", 1, 5200)
+    # 开头、中间、结尾的 stderr 行都在
+    assert "failed module 0" in body
+    assert "failed module 30" in body
+    assert "failed module 59" in body
+    assert len(body) <= 5200
+
+
+def test_extract_log_jest_keeps_failure_details():
+    jest = "\n".join([
+        "PASS tests/a.test.js",
+        "FAIL tests/b.test.js",
+        "  ● b › does thing",
+        "    Expected: 1",
+        "    Received: 2",
+        "Tests: 1 failed, 1 passed, 2 total",
+    ])
+    body, hint = extract_log(jest, "jest", 1, 5200)
+    assert "Expected: 1" in body
+    assert "Received: 2" in body
+
+
+def test_extract_effect_failure_returns_stderr():
+    body, hint = extract_effect("", "rm: cannot remove 'x': Permission denied", 1)
+    assert "Permission denied" in body
+    body2, _ = extract_effect("created dir", "", 0)
+    assert body2 == "操作成功：created dir"
+    body3, _ = extract_effect("", "", 0)
+    assert "操作成功" in body3
+
+
 # ---------------------------------------------------------------------------
 # 数据提取
 # ---------------------------------------------------------------------------
@@ -168,18 +221,30 @@ def test_fold_exact_duplicates():
     assert saved == 2
 
 
-def test_fold_noise_lines_template():
+def test_fold_template_merges_log_noise():
+    # 日志噪声（INFO/通过项）：模板相同 → 折叠 ×N（需求点 6）
     lines = [f"2026-11-30 10:00:{i:02d} INFO processing item {i}"
              for i in range(5)]
     out, saved = fold_duplicates(lines)
     assert saved == 4
     assert "重复 ×5" in out[0]
+    # 通过项也折叠（"折叠通过项"）
+    out2, _ = fold_duplicates([f"PASSED test {i}" for i in range(5)])
+    assert len(out2) == 1 and "重复 ×5" in out2[0]
+
+
+def test_fold_protects_critical_lines():
+    """显著性错误行豁免模板折叠：哪一项失败是诊断关键，必须逐条可辨。"""
+    lines = [f"ERROR: item {i} failed with reason {i}" for i in range(5)]
+    out, saved = fold_duplicates(lines)
+    assert saved == 0
+    assert len(out) == 5
 
 
 def test_fold_does_not_merge_distinct_data_lines():
-    """回归：模板相同的普通数据行（仅数字不同）绝不能合并。"""
+    """回归：数据型禁用模板折叠——模板相同的普通数据行（仅数字不同）不合并。"""
     lines = [f"metric value {i}" for i in range(5)]
-    out, saved = fold_duplicates(lines)
+    out, saved = fold_duplicates(lines, template=False)
     assert saved == 0
     assert len(out) == 5
 
@@ -188,7 +253,7 @@ def test_fold_does_not_merge_git_shas():
     """回归：git log 相同 message 的不同 SHA 不能被折成一行。"""
     lines = [f"{'abcdef0123456789abcdef'[i % 8:i % 8 + 8]} Bump version"
              for i in range(10)]
-    out, saved = fold_duplicates(lines)
+    out, saved = fold_duplicates(lines, template=False)
     assert saved == 0
     assert len(out) == 10
 
@@ -261,6 +326,16 @@ def test_process_output_short_uncompressed(tmp_path):
     assert "hi" in meta["stdout"]
 
 
+def test_process_output_folds_noise_keeps_errors(tmp_path):
+    """日志正文：INFO 噪声模板折叠；显著性错误行逐条保留（哪项失败可辨）。"""
+    stdout = "\n".join(
+        f"2026-11-30 10:00:{i:02d} INFO processing item {i}" for i in range(300))
+    stderr = "\n".join(f"ERROR: item {i} failed" for i in range(100))
+    meta = process_output(_ws(tmp_path), "make build", stdout, stderr, 1, 1.0)
+    assert "[重复 ×" in meta["stdout"]          # INFO 噪声被折叠
+    assert meta["stdout"].count("ERROR: item") == 100  # 错误行逐条保留
+
+
 def test_process_output_stderr_fallback_not_duplicated(tmp_path):
     # 触发压缩路径：stderr 锚点已被日志提取器以行号前缀收进正文时，
     # 保底块不得重复附加（正文里 "fatal thing" 只出现一次）。
@@ -277,6 +352,28 @@ def test_render_header_structure(tmp_path):
     assert rendered.startswith("[out] exit=0")
     assert "id=" in rendered
     assert rendered.endswith("[end]")
+
+
+def test_render_header_includes_elapsed(tmp_path):
+    meta = process_output(_ws(tmp_path), "ls", "a\nb", "", 0, 3.5)
+    rendered = render_for_model(meta)
+    assert "3.5s" in rendered
+
+
+def test_meta_lines_stats(tmp_path):
+    out = "\n".join(f"Package{i:<8} 1.{i}.0" for i in range(300))
+    meta = process_output(_ws(tmp_path), "pip list", out, "", 0, 1.0)
+    assert meta["lines"]["total"] == 300
+    assert meta["lines"]["kept"] == len(meta["stdout"].splitlines())
+
+
+def test_render_error_signal_labels():
+    # 被 SIGKILL/OOM：显式告知，避免模型误判成代码逻辑错误
+    err = render_error({"exit_code": -9, "log_id": "abc"})
+    assert "SIGKILL" in err and "OOM" in err
+    assert "命令超时" in render_error({"exit_code": -1, "log_id": "abc"})
+    assert "用户取消" in render_error({"exit_code": -2, "log_id": "abc"})
+    assert "Exit code 1" in render_error({"exit_code": 1, "log_id": "abc"})
 
 
 # ---------------------------------------------------------------------------
