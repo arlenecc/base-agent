@@ -18,9 +18,11 @@ import time
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .budget import ContextBudget, estimate_tokens
+from .budget import (
+    ContextBudget, calibrate_tokens, estimate_tokens, estimate_tokens_raw,
+)
 from .compressor import (
-    has_summary_tag, l0_capture, l1_trim, l2_summary, strip_summary_tags,
+    has_summary_tag, l0_capture, l1_trim_result, l2_summary, strip_summary_tags,
 )
 from .outcome import (
     ExitReason, KernelState, LLMResponse, StepOutcome, ToolCall, next_state,
@@ -339,6 +341,124 @@ _SAME_TOOL_FAIL_LIMIT = 6   # 同一工具连败 6 次 → 收尾
 # 难达此数，卡死才会）。
 _FAILED_TOTAL_HARD_CAP = 40   # 单 run 失败工具调用累计达此数 → 收尾
 
+
+# ---------------------------------------------------------------------------
+# 护栏计数状态（唯一真源）
+# ---------------------------------------------------------------------------
+import dataclasses  # noqa: E402
+from dataclasses import dataclass, field as _dc_field  # noqa: E402
+
+_CARRIED = {"carried": True}
+
+
+@dataclass
+class GuardState:
+    """护栏计数的唯一真源。
+
+    旧实现把 ~28 个计数器散落成 KernelLoop 的实例属性，并在四处各手工维护
+    一份清单：``run()`` 开头逐个清零、``failure_snapshot()`` 逐个导出、run()
+    里的 seed 逐个回填、``Agent.reset()`` 再挑几个归零。新增一道门禁时漏登记
+    任一处，续跑段就会凭空多出额度（额度放大后单次输入最坏几十轮无墙钟上限）。
+
+    收敛成单一 dataclass 后：
+      * 字段列表就是唯一清单——新增门禁只加一个字段；
+      * ``metadata={"carried": True}`` 标记该计数是否跨续跑段传递，
+        ``snapshot()`` / ``apply_seed()`` 都由这份元数据生成，不再手写键名；
+      * KernelLoop 通过自动生成的同名 property 读写（``self._finish_nudge``
+        等全部调用点无需改动，见 ``_install_guard_properties``）。
+    """
+
+    # ---- 空回复 / 解析失败 / 复读 / 收缩重试 ----
+    empty_retry: int = _dc_field(default=0, metadata=_CARRIED)
+    tool_parse_retry: int = _dc_field(default=0, metadata=_CARRIED)
+    repeat_retry: int = _dc_field(default=0, metadata=_CARRIED)
+    shrink_guard: int = _dc_field(default=0, metadata=_CARRIED)
+    reask_guard: int = _dc_field(default=0, metadata=_CARRIED)
+    kb_content_nudge: int = 0
+    last_no_tool_norm: str = ""
+    same_no_tool_streak: int = 0
+    # ---- 反思门 / 规划门 / 同 hint 拦截 ----
+    finish_nudge: int = _dc_field(default=0, metadata=_CARRIED)
+    final_reflect: int = _dc_field(default=0, metadata=_CARRIED)
+    plan_finish_nudge: int = _dc_field(default=0, metadata=_CARRIED)
+    block_nudge: int = _dc_field(default=0, metadata=_CARRIED)
+    plan_nudged: int = _dc_field(default=0, metadata=_CARRIED)
+    last_redirect_hint: str = _dc_field(default="", metadata=_CARRIED)
+    same_redirect_streak: int = _dc_field(default=0, metadata=_CARRIED)
+    did_work: bool = _dc_field(default=False, metadata=_CARRIED)
+    # ---- 失败恢复记账 ----
+    fail_streak: int = _dc_field(default=0, metadata=_CARRIED)
+    failed_total: int = _dc_field(default=0, metadata=_CARRIED)
+    last_fail: Optional[Tuple[str, str]] = _dc_field(default=None, metadata=_CARRIED)
+    fail_sigs: List[str] = _dc_field(
+        default_factory=list,
+        metadata={"carried": True, "cap": _MAX_FAIL_SIGS})
+    step_fails: int = _dc_field(default=0, metadata=_CARRIED)
+    fail_repeat_streak: int = _dc_field(default=0, metadata=_CARRIED)
+    same_tool_fail_streak: int = _dc_field(default=0, metadata=_CARRIED)
+    same_tool_fail_name: Optional[str] = _dc_field(default=None, metadata=_CARRIED)
+    # ---- 重复调用 / 检索上限 ----
+    repeat_streak: int = _dc_field(default=0, metadata=_CARRIED)
+    sig_counts: Dict[str, int] = _dc_field(default_factory=dict)
+    last_call_sigs: List[str] = _dc_field(default_factory=list, metadata=_CARRIED)
+    rag_search_calls: int = _dc_field(default=0, metadata=_CARRIED)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """导出跨段传递的计数（自动续跑段之间用）。"""
+        out: Dict[str, Any] = {}
+        for f in dataclasses.fields(self):
+            if not f.metadata.get("carried"):
+                continue
+            value = getattr(self, f.name)
+            if isinstance(value, list):
+                value = list(value)
+                cap = f.metadata.get("cap")
+                if cap:
+                    value = value[-cap:]
+            out[f.name] = value
+        return out
+
+    def apply_seed(self, seed: Dict[str, Any]) -> None:
+        """按快照回填（键缺失则保持默认：兼容旧快照）。"""
+        for f in dataclasses.fields(self):
+            if not f.metadata.get("carried") or f.name not in seed:
+                continue
+            value = seed.get(f.name)
+            current = getattr(self, f.name)
+            if isinstance(current, list):
+                setattr(self, f.name, list(value or []))
+            elif isinstance(current, bool):
+                setattr(self, f.name, bool(value))
+            elif isinstance(current, int):
+                setattr(self, f.name, int(value or 0))
+            elif isinstance(current, str):
+                setattr(self, f.name, str(value or ""))
+            else:
+                setattr(self, f.name, value)
+
+
+def _install_guard_properties(cls):
+    """为 GuardState 的每个字段生成 ``self._<字段>`` property。
+
+    内核循环里上百处 ``self._finish_nudge`` 读写保持原样，状态却集中在一个
+    dataclass 里——避免一次性大改调用点带来的回归风险。
+    """
+    for f in dataclasses.fields(GuardState):
+        attr = "_" + f.name
+
+        def getter(self, _name=f.name):
+            # __dict__ 直取：单测会用 KernelLoop.__new__ 绕过 __init__。
+            return getattr(self.__dict__.setdefault("_guards", GuardState()),
+                           _name)
+
+        def setter(self, value, _name=f.name):
+            setattr(self.__dict__.setdefault("_guards", GuardState()),
+                    _name, value)
+
+        setattr(cls, attr, property(getter, setter))
+    return cls
+
+
 # 「模型在向用户追问必要信息」的信号。只在任务未起步时作为放行依据，
 # 因此刻意收得比反思门的禁止清单更窄：只认真正索取信息的句式，不认
 # 「请问需要我继续吗」这类停车话术（后者由反思门继续拦）。
@@ -420,6 +540,7 @@ class KernelResult:
         return f"<KernelResult {self.reason.value} turns={self.turns} len={len(self.text)}>"
 
 
+@_install_guard_properties
 class KernelLoop:
     """三态自动机主循环。"""
 
@@ -434,6 +555,7 @@ class KernelLoop:
         session: Optional[Session] = None,
         hooks: Optional[KernelHooks] = None,
         log: Optional[Callable[[str], None]] = None,
+        trace: Optional[Callable[..., None]] = None,
         max_turns: int = 0,
     ):
         # llm 允许是「对象」或「返回对象的 callable」。UI 会整体替换
@@ -446,6 +568,8 @@ class KernelLoop:
         self.volatile_context = volatile_context
         self.hooks = hooks or KernelHooks()
         self.log = log or (lambda *_a, **_k: None)
+        # 结构化 trace 钩子（旁路）：``trace(event, **fields)``。置空则零开销。
+        self._trace = trace or (lambda *_a, **_k: None)
         self.session = session or Session(
             budget=ContextBudget(
                 int(getattr(config, "kernel_max_context_tokens", 30_000) or 30_000)
@@ -473,54 +597,21 @@ class KernelLoop:
         # 当前 run 的工具下发模式（run() 开始时确定，整段固定——见 schemas()）
         self._tool_mode = "full"
         self._schema_tokens = 0
-        self._empty_retry = 0
-        self._tool_parse_retry = 0
-        self._shrink_guard = 0
-        self._reask_guard = 0
-        # 知识库内容询问未调工具的纠正次数（每次 run 重置，见 run()）
-        self._kb_content_nudge = 0
-        # 通用复读防护：同一段正文反复出现且不调用工具时回滚重试，超过上限
-        # 给用户可见的终止说明（见 _looks_degenerate_text）。
-        self._repeat_retry = 0
-        self._last_no_tool_norm = ""
-        self._same_no_tool_streak = 0
+        # 护栏计数的唯一真源（字段清单见 GuardState；本类上的 self._xxx 由
+        # _install_guard_properties 生成，写入即落到这里）。必须在任何
+        # self._<guard> 读写之前创建。
+        self._guards = GuardState()
         self._turns_used = 0
         self._last_consolidated_turn = -1
         self._total_tokens = 0
-        self._finish_nudge = 0
-        # 收尾前成果核验反思计数（见 _FINAL_REFLECT_MAX）
-        self._final_reflect = 0
-        # 「同一条纠正提示」连续重复计数（见 _MAX_SAME_REDIRECTS）
-        self._last_redirect_hint = ""
-        self._same_redirect_streak = 0
         # 本地后端标记：决定是否跳过「强制先建执行计划」（见 run()）。
         self._is_local_backend = False
-        # ---- 失败恢复记账（每次 run() 重置）----
-        self._fail_streak = 0        # 连续失败的工具调用数（任一批全成功即清零）
-        self._failed_total = 0       # 本次 run 失败总数；>0 即放宽反思门预算
-        self._last_fail: Optional[Tuple[str, str]] = None   # 最近一次 (工具名, 错误)
-        self._fail_sigs: List[str] = []          # 近期失败调用签名（原样重试检测）
-        self._step_fails = 0         # 上次 update_plan 之后的失败数 ≈ 当前步骤的尝试次数
-        self._block_nudge = 0        # 「未充分尝试就 blocked」已提醒次数
-        # 本段是否真的动过手（调用过非 update_plan 的工具）。建完计划一次实际
-        # 工具调用都没有就想收尾 = 「只规划不执行」，反思门必须多拦几次。
-        self._did_work = False
-        # 补建提示计数：已开始执行但 plan 仍空时，最多提醒 _PLAN_NUDGE_MAX 次。
-        self._plan_nudged = 0
-        self._plan_finish_nudge = 0
-        # 重复调用检测（成功调用也会空转，见 ACT 态同名注释）；run() 会重置。
-        self._repeat_streak = 0
-        # 同签名累计计数（run 内全局，见 _SIG_TOTAL_LIMIT）
-        self._sig_counts: Dict[str, int] = {}
-        self._last_call_sigs: List[str] = []
-        # 失败调用「原样重试」熔断计数（连续相同失败签名次数）；run() 会重置。
-        self._fail_repeat_streak = 0
-        # 同一工具连续失败计数（不论参数是否相同）；run() 会重置。用于问候
-        # 场景快速收尾（弱模型死磕同一工具只换参数）。
-        self._same_tool_fail_streak = 0
-        self._same_tool_fail_name: Optional[str] = None
         # 上层（Agent 自动续跑）注入的「上一段失败上下文」，run() 开始时消费一次。
         self._seed_failures: Optional[Dict[str, Any]] = None
+
+    def reset_guards(self) -> None:
+        """会话级归零（Agent.reset「清空对话」调用）。"""
+        self._guards = GuardState()
 
     # ------------------------------------------------------------------
     # 注入的能力：工具 schema
@@ -619,29 +710,9 @@ class KernelLoop:
         """
         session = self.session
         self.state = KernelState.THINK
-        self._empty_retry = 0
-        self._tool_parse_retry = 0
-        self._shrink_guard = 0
-        self._reask_guard = 0
-        self._kb_content_nudge = 0
-        self._repeat_retry = 0
-        self._last_no_tool_norm = ""
-        self._same_no_tool_streak = 0
-        self._finish_nudge = 0
-        self._final_reflect = 0
-        self._fail_streak = 0
-        self._failed_total = 0
-        self._last_fail = None
-        self._fail_sigs = []
-        self._step_fails = 0
-        self._block_nudge = 0
-        self._did_work = False
-        self._plan_nudged = 0
-        self._plan_finish_nudge = 0
-        # 同 hint 连续拦截计数：续跑段继承（seed 在下方覆盖），否则每段
-        # 重新获得额度，5 段又能各拦 2 次。
-        self._last_redirect_hint = ""
-        self._same_redirect_streak = 0
+        # 每段从干净的护栏状态开始（字段清单 = GuardState；跨段要继承的计数
+        # 由 apply_seed 统一回填）。
+        self._guards = GuardState()
         # 本地小模型不遵守「先建计划」的软提示；由 run() 检测后端后跳过该门。
         _client = self._llm()
         self._is_local_backend = getattr(_client, "_backend", None) in (
@@ -654,15 +725,6 @@ class KernelLoop:
         self._tool_mode = "lite" if (
             not resume and self._is_simple_input(user_input)
             and not _NEEDS_FULL_TOOLS_RE.search(user_input or "")) else "full"
-        # 重复调用检测（成功调用同样空转，见 ACT 态的重复调用检测注释）
-        self._repeat_streak = 0
-        self._sig_counts = {}
-        # rag_search 轮内计数（硬上限见 _RAG_SEARCH_MAX_PER_RUN）
-        self._rag_search_calls = 0
-        self._last_call_sigs: List[str] = []
-        self._fail_repeat_streak = 0
-        self._same_tool_fail_streak = 0
-        self._same_tool_fail_name = None
         # 续跑段（Agent 自动续跑）跳过「规划前置门」：续跑由系统提示驱动，
         # 其 user_input 含「步骤 / 继续执行」等多步信号，不应被当成用户发起的
         # 多步任务而强制先建计划——否则会把续跑段的正常收尾也卡掉。
@@ -671,36 +733,11 @@ class KernelLoop:
         # 不这么做的话，新段 _failed_total=0 → 反思门退回默认 2 次预算，且提醒里
         # **不再有任何错误信息** —— 模型在续跑段完全不知道上一段卡在哪，只能
         # 瞎试或再次停车。这正是「失败后就停住、等人提醒」在多段续跑下的放大器。
+        # 哪些计数跨段继承由 GuardState 的 metadata 决定，不再手写键名清单。
         seed = self._seed_failures
         self._seed_failures = None
         if seed:
-            self._failed_total = int(seed.get("failed_total", 0) or 0)
-            self._last_fail = seed.get("last_fail") or None
-            self._fail_sigs = list(seed.get("fail_sigs") or [])[-_MAX_FAIL_SIGS:]
-            self._fail_streak = int(seed.get("fail_streak", 0) or 0)
-            # 防死循环计数跨段续上（见 failure_snapshot 注释）
-            self._finish_nudge = int(seed.get("finish_nudge", 0) or 0)
-            self._final_reflect = int(seed.get("final_reflect", 0) or 0)
-            self._plan_finish_nudge = int(seed.get("plan_finish_nudge", 0) or 0)
-            self._block_nudge = int(seed.get("block_nudge", 0) or 0)
-            self._empty_retry = int(seed.get("empty_retry", 0) or 0)
-            self._tool_parse_retry = int(seed.get("tool_parse_retry", 0) or 0)
-            self._reask_guard = int(seed.get("reask_guard", 0) or 0)
-            self._repeat_retry = int(seed.get("repeat_retry", 0) or 0)
-            self._plan_nudged = int(seed.get("plan_nudged", 0) or 0)
-            self._last_redirect_hint = str(seed.get("last_redirect_hint", "") or "")
-            self._same_redirect_streak = int(seed.get("same_redirect_streak", 0) or 0)
-            self._fail_repeat_streak = int(seed.get("fail_repeat_streak", 0) or 0)
-            self._same_tool_fail_streak = int(
-                seed.get("same_tool_fail_streak", 0) or 0)
-            self._same_tool_fail_name = seed.get("same_tool_fail_name")
-            self._did_work = bool(seed.get("did_work", False))
-            # 续跑段继承本用户轮次已用的检索次数，硬上限才是真正的 3 次。
-            self._rag_search_calls = int(seed.get("rag_search_calls", 0) or 0)
-            self._repeat_streak = int(seed.get("repeat_streak", 0) or 0)
-            self._last_call_sigs = list(seed.get("last_call_sigs") or [])
-            self._step_fails = int(seed.get("step_fails", 0) or 0)
-            self._shrink_guard = int(seed.get("shrink_guard", 0) or 0)
+            self._guards.apply_seed(seed)
         # max_turns 是「本次 run() 的轮次上限」，不是「整个会话的累计轮次」。
         # Session.turn_index 跨 run() 单调递增（它就是历史编号），拿它当循环
         # 上界会让 Agent 在累计 N 轮之后彻底不再调用 LLM。
@@ -718,7 +755,7 @@ class KernelLoop:
 
         pending = user_input
         final_text = ""
-        exit_reason = ExitReason.MAX_TURNS
+        exit_reason = self._exit(ExitReason.MAX_TURNS)
         # 原始任务文本：rollback 路径的纠正提示必须自带它（见 _carry_task）。
         task_text = user_input or ""
 
@@ -760,6 +797,12 @@ class KernelLoop:
                 self._last_redirect_hint = key
                 self._same_redirect_streak = 1
             if self._same_redirect_streak > _MAX_SAME_REDIRECTS:
+                try:
+                    self._trace("guard", kind="redirect_exhausted",
+                                hint=key[:120],
+                                streak=int(self._same_redirect_streak))
+                except Exception:
+                    pass
                 return None
             tcs = list(tool_calls or [])
             results = [
@@ -779,6 +822,12 @@ class KernelLoop:
             # 无限循环；反思门/成果核验才需要在本轮提交后清零。
             if reset_guards:
                 self._reset_retry_guards()
+            try:
+                self._trace("guard", kind="redirect", hint=key[:120],
+                            streak=int(self._same_redirect_streak),
+                            tools=len(tcs))
+            except Exception:
+                pass
             return pending if pending is not None else _carry_task(hint)
 
         # ---- 寒暄 / 能力类问答：直接文字作答，完全不进 LLM 循环 ----
@@ -801,13 +850,18 @@ class KernelLoop:
             # 前缀分叉 → 全量预填充（GGUF 实测 reuse=0）。寒暄/能力问答对
             # 后续任务无信息量，不进历史既保住跨轮 KV 复用，也不污染上下文。
             self.log("[kernel] 寒暄/能力类问答，直接文字作答（跳过 LLM 循环）")
+            try:
+                self._trace("kernel_exit", reason="smalltalk", turns=0,
+                            text_len=len(final_text or ""))
+            except Exception:
+                pass
             return KernelResult(final_text, ExitReason.DONE, 0, False,
                                 no_memory=True)
 
         while self._turns_used < self.max_turns:
             if self._cancelled():
                 self.log("[kernel] 收到取消请求，终止")
-                exit_reason = ExitReason.CANCELLED
+                exit_reason = self._exit(ExitReason.CANCELLED)
                 break
 
             # ---- CONSOLIDATE ----
@@ -847,6 +901,12 @@ class KernelLoop:
                     pass
                 self.log(f"[kernel] CONSOLIDATE ({reason}) folded={folded} {session.stats()}")
                 try:
+                    self._trace("consolidate", reason=reason, folded=int(folded),
+                                turns=len(session.turns),
+                                digest=len(session.extra_digest))
+                except Exception:
+                    pass
+                try:
                     self.hooks.consolidated(session, reason)
                 except Exception as e:
                     self.log(f"[kernel] consolidate hook error: {e}")
@@ -860,7 +920,7 @@ class KernelLoop:
                         self.hooks.consolidated(session, "fold-exhausted")
                     except Exception:
                         pass
-                self.state = next_state(KernelState.CONSOLIDATE, "done")
+                self.state = self._advance("done")
 
             # ---- THINK ----
             self.state = KernelState.THINK
@@ -924,14 +984,14 @@ class KernelLoop:
                     self.hooks.failed(session, str(e))
                 except Exception:
                     pass
-                exit_reason = ExitReason.ERROR
+                exit_reason = self._exit(ExitReason.ERROR)
                 break
 
             if resp is None:                      # 流式期间被取消
                 # 这一轮只有 user 没有 assistant，留着会让历史出现两条相邻
                 # user 消息；取消即丢弃，回退掉。
                 self._rollback_turn(session)
-                exit_reason = ExitReason.CANCELLED
+                exit_reason = self._exit(ExitReason.CANCELLED)
                 break
 
             # 本地后端的寒暄/能力类问答已在进入循环前短路（不调 LLM、不派发
@@ -999,7 +1059,7 @@ class KernelLoop:
                     session.finish_turn(
                         rec, final_text, [], [], l2_summary(final_text),
                         raw_content=resp.raw_content)
-                    exit_reason = ExitReason.DONE
+                    exit_reason = self._exit(ExitReason.DONE)
                     break
                 # 反思门：模型想收尾，但计划里还有未完成步骤 —— 不能就这么放它
                 # 走。这正是「半路任务跑丢 / 直接就停了」的主因：模型自认为做完
@@ -1025,7 +1085,7 @@ class KernelLoop:
                                         l2_summary(resp.content),
                                         raw_content=resp.raw_content)
                     self.log("[kernel] 任务未起步且模型在向用户追问必要信息 → 收下提问，交给用户回答")
-                    exit_reason = ExitReason.DONE
+                    exit_reason = self._exit(ExitReason.DONE)
                     break
                 # 多步任务却连执行计划都没写、也没真正动手就想收尾 —— 这正是
                 # 「思考里显示计划 + 声称开始第一个任务，然后就停住、什么也没干」
@@ -1224,7 +1284,7 @@ class KernelLoop:
                     session.finish_turn(rec, final_text, [], [],
                                         l2_summary(final_text),
                                         raw_content=resp.raw_content)
-                    exit_reason = ExitReason.DONE
+                    exit_reason = self._exit(ExitReason.DONE)
                     break
                 if event == "reask":
                     self._reask_guard += 1
@@ -1254,7 +1314,7 @@ class KernelLoop:
                     session.finish_turn(rec, resp.content, [], [],
                                         l2_summary(resp.content),
                                         raw_content=resp.raw_content)
-                    exit_reason = ExitReason.DONE
+                    exit_reason = self._exit(ExitReason.DONE)
                     break
                 final_text = resp.content
                 if not (final_text or "").strip() and (resp.reasoning or "").strip():
@@ -1266,11 +1326,11 @@ class KernelLoop:
                 session.finish_turn(rec, final_text, [], [],
                                     l2_summary(final_text),
                                     raw_content=resp.raw_content)
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
 
             # ---- ACT ----
-            self.state = next_state(KernelState.THINK, "has_calls")
+            self.state = self._advance("has_calls")
             tool_calls = resp.tool_calls
             # 真正发起工具调用 → 复读防护清零，避免上一轮的垃圾正文影响后续。
             self._repeat_retry = 0
@@ -1408,7 +1468,7 @@ class KernelLoop:
                     final_text = (resp.content or "").strip() or (
                         "（同一工具调用已重复多次，已停止本轮以避免空转。"
                         "请基于已获取的信息换一种做法，或换个说法再问一次。）")
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
             if sigs and sigs == self._last_call_sigs:
                 self._repeat_streak += 1
@@ -1430,7 +1490,7 @@ class KernelLoop:
                         final_text = (resp.content or "").strip() or (
                             "（检测到连续重复的工具调用，已停止本轮以避免空转。"
                             "请换一种做法或换个说法再问一次。）")
-                    exit_reason = ExitReason.DONE
+                    exit_reason = self._exit(ExitReason.DONE)
                     break
                 # 只收集、不直接赋值 pending：pending 会在下面被
                 # `pending = "\n".join(parts)` 整体覆盖（_to_outcomes 对每个
@@ -1485,13 +1545,13 @@ class KernelLoop:
 
             if any(o.should_exit for o in outcomes):
                 final_text = (resp.content or "").strip() or "（工具要求中断本轮。）"
-                exit_reason = ExitReason.INTERRUPT
+                exit_reason = self._exit(ExitReason.INTERRUPT)
                 break
 
             next_prompts = sorted({o.next_prompt for o in outcomes if o.next_prompt})
             if not next_prompts:
                 final_text = (resp.content or "").strip() or "（本轮已结束。）"
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
 
             parts = list(next_prompts)
@@ -1534,7 +1594,7 @@ class KernelLoop:
                 if not final_text:
                     final_text = (resp.content
                                   or "（工具调用持续失败，已停止当前回合）")
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
             elif ft >= _SAME_TOOL_FAIL_LIMIT:
                 # 「同一工具连续失败（不论参数）」熔断：签名每次微变即可绕过
@@ -1544,7 +1604,7 @@ class KernelLoop:
                 if not final_text:
                     final_text = (resp.content
                                   or "（工具调用持续失败，已停止当前回合）")
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
             elif self._failed_total >= _FAILED_TOTAL_HARD_CAP:
                 # 绝对兜底：失败-成功交替抖动时前两类熔断被穿插成功清零，
@@ -1554,7 +1614,7 @@ class KernelLoop:
                 if not final_text:
                     final_text = (resp.content
                                   or "（工具调用持续失败，已停止当前回合）")
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
             elif (self._is_greeting(user_input)
                   and not (resp.content or "").strip()):
@@ -1568,12 +1628,12 @@ class KernelLoop:
                 # 「读文件」等短任务会被误杀、丧失自我恢复机会。
                 self.log("[kernel] 问候无文字答复，直接文字收尾（避免空转）")
                 final_text = resp.content or "你好！有什么可以帮你的吗？"
-                exit_reason = ExitReason.DONE
+                exit_reason = self._exit(ExitReason.DONE)
                 break
             pending = "\n".join(parts)
-            self.state = next_state(KernelState.ACT, "continue")
+            self.state = self._advance("continue")
         else:
-            exit_reason = ExitReason.MAX_TURNS
+            exit_reason = self._exit(ExitReason.MAX_TURNS)
 
         if exit_reason == ExitReason.MAX_TURNS and not final_text:
             final_text = (
@@ -1614,6 +1674,15 @@ class KernelLoop:
             except Exception as e:
                 self.log(f"[kernel] finished hook error: {e}")
 
+        try:
+            self._trace("kernel_exit", reason=str(exit_reason),
+                        turns=int(self._turns_used),
+                        failed_total=int(self._failed_total),
+                        failed_streak=int(self._fail_streak),
+                        text_len=len(final_text or ""))
+        except Exception:
+            pass
+
         return KernelResult(final_text, exit_reason, self._turns_used,
                             self.distill_requested)
 
@@ -1653,6 +1722,33 @@ class KernelLoop:
         except Exception as e:
             self.log(f"[kernel] invalidate_kv failed: {e}")
 
+    def _calibrate_estimator(self, messages: List[Dict[str, Any]],
+                             usage: Dict[str, Any]) -> None:
+        """用 API 回传的 prompt_tokens 校准 estimate_tokens（见 budget 注释）。
+
+        只在有真实 prompt_tokens 时生效；本地后端不回传该字段，系数保持 1.0。
+        """
+        actual = 0
+        try:
+            actual = int(usage.get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            return
+        if actual <= 0:
+            return
+        try:
+            est = estimate_tokens_raw(json.dumps(messages, ensure_ascii=False,
+                                                 default=str))
+            est += estimate_tokens_raw(json.dumps(self.schemas() or [],
+                                                  ensure_ascii=False))
+            factor = calibrate_tokens(est, actual)
+        except Exception as e:  # pragma: no cover - 校准失败不影响主流程
+            self.log(f"[kernel] token 校准失败: {e}")
+            return
+        try:
+            self._trace("calibrate", estimated=est, actual=actual, factor=factor)
+        except Exception:
+            pass
+
     def _can_rewind_kv(self) -> bool:
         """当前本地缓存能否安全回退一轮（决定回滚 vs append-only 纠正）。"""
         try:
@@ -1688,8 +1784,13 @@ class KernelLoop:
             live_est = 0
             got_any = False
             seen_done = False
+            stream_truncated = False
             try:
-                stream = self._llm().chat_stream(
+                llm = self._llm()
+                # 网络后端在客户端内部做退避重试；退避期间也要响应「终止对话」。
+                if hasattr(llm, "cancel_check"):
+                    llm.cancel_check = self._cancelled
+                stream = llm.chat_stream(
                     messages,
                     tools=self.schemas(),
                     temperature=getattr(self.config, "temperature", 0.7),
@@ -1713,6 +1814,7 @@ class KernelLoop:
                         live_est += estimate_tokens(ev.content)
                     elif t == "done":
                         seen_done = True
+                        stream_truncated = bool(getattr(ev, "truncated", False))
                         calls = getattr(ev, "tool_calls", None) or []
                         usage = getattr(ev, "usage", None) or {}
                         raw_buf = getattr(ev, "raw_content", "") or ""
@@ -1763,7 +1865,16 @@ class KernelLoop:
                 # 只有「一个 chunk 都没收到」才重试：已吐过内容的流重试会拼接两段输出。
                 if got_any or attempt >= _MAX_LLM_RETRIES:
                     raise
-                if self._is_context_error(str(e)) or re.search(r"HTTP 4\d\d", str(e)):
+                if self._is_context_error(str(e)):
+                    raise
+                status = getattr(e, "status", None)
+                if status is not None:
+                    # HTTP 客户端已按状态码分类：4xx（除 429/408 等）重发只会
+                    # 再烧一次额度；客户端内部已退避重试过的也不再叠加第二层，
+                    # 否则一次 429 会被放大成 (1+3)×(1+2) 次请求。
+                    if not getattr(e, "retryable", False) or getattr(e, "retried", 0):
+                        raise
+                elif re.search(r"HTTP 4\d\d", str(e)):
                     raise
                 attempt += 1
                 delay = _LLM_RETRY_BASE_DELAY * (2 ** (attempt - 1))
@@ -1783,15 +1894,16 @@ class KernelLoop:
             return None
 
         reasoning_text = "".join(reasoning_buf)
-        if not seen_done and ("".join(content_buf) or reasoning_text):
+        if stream_truncated or (not seen_done and ("".join(content_buf) or reasoning_text)):
             # 流被截断（网络断开 / 服务端提前结束）——必须留下可见痕迹。
-            self.log("[agent] warning: LLM stream ended without 'done' event")
+            self.log("[agent] warning: LLM stream ended without 'done' event（可能截断）")
 
         if usage:
             try:
                 self.callbacks.on_usage(usage)
             except Exception:
                 pass
+            self._calibrate_estimator(messages, usage)
             details = usage.get("completion_tokens_details") or {}
             api_reasoning = int(details.get("reasoning_tokens") or 0) if isinstance(details, dict) else 0
             est_reasoning = estimate_tokens(reasoning_text)
@@ -1828,6 +1940,7 @@ class KernelLoop:
             tool_calls=self._unique_call_ids(named),
             usage=usage,
             raw_content=raw_buf,
+            truncated=stream_truncated,
         )
         if not resp.tool_calls:
             # 后端（GGUF/HTTP 等）可能把调用写在正文/思考里且没解析成功。
@@ -1913,11 +2026,14 @@ class KernelLoop:
                 # （"短任务不许碰长期记忆"），否则绕过门控照样写知识图谱。
                 if "REJECTED" not in self._result_text(res):
                     self.distill_requested = True
-            # L0：先兜住病态长度（工具本身没上限时保护进程内存），
-            # L1：再按 RAW 区余额裁到真正要注入的长度。
+            # L0：先兜住病态长度（工具本身没上限时保护进程内存）；
+            # L1：按 RAW 区余额裁剪，并套上不可信数据边界。denoise 只对
+            # HTML/搜索类工具开启，file_read/code_run/MCP 原文必须保真。
+            captured = l0_capture(self._result_text(res), hard_cap=_L0_HARD_CAP)
+            denoise = tc.name in ("web_scan", "web_search", "search_tool")
             out.append(StepOutcome(
-                data=l1_trim(l0_capture(self._result_text(res), hard_cap=_L0_HARD_CAP),
-                             max_chars),
+                data=l1_trim_result(tc.name, captured, max_chars,
+                                    denoise=denoise),
                 next_prompt="\n"))
         return out
 
@@ -1940,6 +2056,19 @@ class KernelLoop:
     # 下一轮的恢复指令（换方案 / 先诊断），同时防住两种浪费——原样重试同一个
     # 失败调用、没试几次就把步骤标记 blocked。
     # ------------------------------------------------------------------
+    def _advance(self, event: str) -> Any:
+        """唯一的状态写入口；未知事件保持当前状态而非写入裸字符串。"""
+        nxt = next_state(self.state, event)
+        return nxt if isinstance(nxt, KernelState) else self.state
+
+    def _exit(self, reason: ExitReason) -> ExitReason:
+        """唯一的退出记账口：所有 `exit_reason = ...` 都走这里。"""
+        try:
+            self._trace.emit("kernel_exit", reason=str(reason))
+        except Exception:
+            pass
+        return reason
+
     @staticmethod
     def _result_ok(res: Any) -> Tuple[bool, str]:
         """ToolResult → (是否成功, 错误摘要)。None/异常形态一律算失败。"""
@@ -1964,47 +2093,12 @@ class KernelLoop:
 
         段与段之间内核记账会被 run() 重置，失败信息随之中断——续跑段就不知道
         上一段卡在哪。上层把本快照用 ``seed_failures`` 注入下一段即可续上。
+
+        跨段传递的键由 ``GuardState`` 的 ``carried`` 元数据决定：新增一道门禁
+        时只需在 dataclass 里标一下，不必再在这里补一行（漏写正是历史上「续跑
+        段凭空多出额度」的成因）。
         """
-        return {
-            "failed_total": self._failed_total,
-            "last_fail": self._last_fail,
-            "fail_sigs": list(self._fail_sigs)[-_MAX_FAIL_SIGS:],
-            "fail_streak": self._fail_streak,
-            # 防死循环的各类 nudge 计数也必须跨段传递：run() 每次都会把它们清零，
-            # 而 Agent 最多自动续跑 4 段 —— 不传的话「段内最多拦 N 次」会被放大
-            # 成 4×N 次，单次用户输入最坏 4×15 轮 LLM 调用且没有墙钟上限，
-            # 推理模型下可能几十分钟不返回任何结果。
-            "finish_nudge": self._finish_nudge,
-            "final_reflect": self._final_reflect,
-            "plan_finish_nudge": self._plan_finish_nudge,
-            "block_nudge": self._block_nudge,
-            "empty_retry": self._empty_retry,
-            "reask_guard": self._reask_guard,
-            "tool_parse_retry": self._tool_parse_retry,
-            "repeat_retry": self._repeat_retry,
-            "plan_nudged": self._plan_nudged,
-            # 同 hint 连续拦截计数跨段继承：否则每段各重置，5 段又能各拦 2 次。
-            "last_redirect_hint": self._last_redirect_hint,
-            "same_redirect_streak": self._same_redirect_streak,
-            "fail_repeat_streak": self._fail_repeat_streak,
-            "same_tool_fail_streak": self._same_tool_fail_streak,
-            "same_tool_fail_name": self._same_tool_fail_name,
-            # 上一段是否已经真正干过活。不传的话续跑段 _did_work=False，
-            # 反思门文案会变成「你还一次工具都没调用」（对已经干过活的段是错的，
-            # 会误导模型），失败感知预算也会从 6 掉回 2。
-            "did_work": self._did_work,
-            # rag_search 硬上限按「用户轮次」而非「内核段」计：自动续跑最多
-            # 4 段，若每段各自清零，单次用户输入最坏可检索 4×3=12 次，
-            # 与「outliner 后 search 不超过 3 次」的约束直接相悖。
-            "rag_search_calls": self._rag_search_calls,
-            # 这四个若不在段间传递，每段都会重新获得「5 次重复调用空转 /
-            # 3 次上下文收缩重试」的额度，且 _premature_block 丢失步骤内
-            # 失败次数；叠加最多 5 段续跑会放大成 75 轮 LLM。
-            "repeat_streak": self._repeat_streak,
-            "last_call_sigs": list(self._last_call_sigs),
-            "step_fails": self._step_fails,
-            "shrink_guard": self._shrink_guard,
-        }
+        return self._guards.snapshot()
 
     def seed_failures(self, snapshot: Optional[Dict[str, Any]]) -> None:
         """把上一段的失败上下文带进下一段 run()（自动续跑用）。
@@ -2050,6 +2144,13 @@ class KernelLoop:
         prev_fail_sig = self._fail_sigs[-1] if self._fail_sigs else None
         for tc, res in zip(tool_calls, raw_results):
             ok, err = self._result_ok(res)
+            # 用户取消/截止时间属于控制流信号，不是任务失败；不能污染
+            # 失败记账、换方案提示和跨段 seed_failures。
+            if ok or getattr(res, "cancelled", False) \
+                    or getattr(res, "deadline_exceeded", False):
+                if tc.name == "update_plan" and ok:
+                    plan_mutated = True
+                continue
             if tc.name == "update_plan":
                 if ok:
                     plan_mutated = True
@@ -2293,9 +2394,9 @@ class KernelLoop:
             text = "".join(parts).strip()
             if text:
                 return text
-        except Exception as e:  # 兜底生成失败也不应让整轮变空
-            self.log(f"[kernel] 关思考兜底作答失败，退回原始思考: {e}")
-        return reasoning
+        except Exception as e:  # 兜底失败也不能把内部思考泄露成最终答复
+            self.log(f"[kernel] 关思考兜底作答失败: {e}")
+        return ""
 
     def _is_degenerate_no_tool(self, resp: LLMResponse) -> bool:
         """无工具回复是否在成段复读 / 与上一轮完全相同。
@@ -2317,6 +2418,11 @@ class KernelLoop:
         return self._same_no_tool_streak >= 2
 
     def _no_tool_event(self, resp: LLMResponse) -> str:
+        if getattr(resp, "truncated", False):
+            self._empty_retry += 1
+            self.log("[kernel] LLM 流未收到 [DONE]，按截断回复重试 "
+                     f"({self._empty_retry}/{_MAX_EMPTY_RETRY})")
+            return "retry" if self._empty_retry <= _MAX_EMPTY_RETRY else "done"
         content = (resp.content or "").strip()
         # 工具调用文本存在、但解析器没抽出结构化调用（格式不标准 / 未闭合 /
         # JSON 里有裸换行）。不能按普通空回复处理：给一次明确的格式纠正，

@@ -200,7 +200,31 @@ def test_system_prompt_memory_switch_default_off(tmp_path):
         "transcript", "", MemoryLayout(str(tmp_path)))
     assert "不依赖 L0/L1 常驻" in payload["decision_tree"]
     assert "write_rules" in payload and payload["paths"]["L2"]
+    assert any("指不出来源" in r for r in payload["write_rules"]), \
+        "每条记忆必须可追溯到具体工具调用"
     assert os.path.isfile(l0_path), "工具调用时应按需物化 L0"
+
+
+def test_fact_extraction_input_keeps_tool_evidence_anchors(tmp_path):
+    """抽取器必须看到工具证据，且回执给出可引用的 source 锚点。"""
+    from agent.memory_v2 import _session_text_for_facts, long_term_update_payload
+
+    raw = (
+        "## [T3] 2026-12-08 10:00:00\n\n"
+        "### USER\n知识库里有什么\n\n"
+        "### TOOLS\n"
+        "- call rag_tools: {'op': 'status'}\n"
+        "- result rag_tools: 已存储切片数 0\n\n"
+        "### ASSISTANT_RESPONSE\n知识库为空\n\n"
+    )
+    text = _session_text_for_facts(raw)
+    assert "[T3/tool1]" in text and "call rag_tools" in text
+    assert "[T3/tool1.result]" in text and "已存储切片数 0" in text
+
+    payload = long_term_update_payload(text, "", MemoryLayout(str(tmp_path)))
+    assert "T3/tool1" in payload["evidence_anchors"]
+    assert "T3/tool1.result" in payload["evidence_anchors"]
+    assert any("[source:" in r for r in payload["write_rules"])
 
 
 def test_l0_full_materialized_but_never_overwritten(layout):
@@ -356,8 +380,14 @@ def test_l23_write_syncs_l1_and_invalidates_prompt_cache(cfg, layout):
     agent.kernel.dispatcher = _Stub()
     agent.kernel.run("记录事实")
     assert "NEW_SECTION" in open(layout.l1_path, encoding="utf-8").read()
-    # 缓存失效后下一轮重新拼的 system prompt 必须带上新索引（改进 4：同步并加载）
-    assert "NEW_SECTION" in mock.calls[-1]["messages"][0]["content"]
+    # 系统提示会话内 pin（保 KV 前缀）：新索引**不**重拼进 system prompt，
+    # 而是由 volatile_context 以增量形式注入用户消息。
+    all_msgs = [m for c in mock.calls for m in c["messages"]]
+    system_msgs = [m for m in all_msgs if m.get("role") == "system"]
+    assert system_msgs and all("NEW_SECTION" not in str(m.get("content", ""))
+                               for m in system_msgs)
+    assert any("NEW_SECTION" in str(m.get("content", ""))
+               for m in all_msgs if m.get("role") != "system")
 
 
 # ---------------------------------------------------------------------------

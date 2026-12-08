@@ -7,8 +7,10 @@ turns the context from "shrink when it explodes" (old behaviour) into
 """
 from __future__ import annotations
 
+import contextvars
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional
 
 
 # 密度常数偏保守：宁可高估触发折叠，也不要低估后静默突破 30k。
@@ -29,8 +31,8 @@ _CJK_DELETE_TABLE = {
 }
 
 
-def estimate_tokens(text: str) -> int:
-    """Rough token count. ASCII fast path keeps the hot loop cheap."""
+def estimate_tokens_raw(text: str) -> int:
+    """纯字符密度的估算（未校准）。ASCII fast path keeps the hot loop cheap."""
     if not text:
         return 0
     if text.isascii():
@@ -39,6 +41,78 @@ def estimate_tokens(text: str) -> int:
     cjk = len(text) - len(text.translate(_CJK_DELETE_TABLE))
     other = len(text) - cjk
     return max(1, int(cjk / _CJK_CHARS_PER_TOKEN + other / _ASCII_CHARS_PER_TOKEN))
+
+
+# ---------------------------------------------------------------------------
+# 用真实 usage 校准估算器
+#
+# 字符密度常数是通用经验值，换模型/换分词器就偏：偏大则白白折叠掉还能放下的
+# 历史，偏小则「30k 硬顶」只是记账。每轮 API 都回传 prompt_tokens，直接拿它与
+# 我们的估算做滑动比值，把系数收敛到当前模型上。
+# ---------------------------------------------------------------------------
+_calibration_lock = threading.RLock()
+_calibration = 1.0  # 默认 key 的历史别名，兼容既有测试直接读写
+_calibrations: Dict[str, float] = {}
+_calibration_key = contextvars.ContextVar("agent_calibration_key", default="default")
+_CAL_MIN, _CAL_MAX = 0.6, 1.8
+# 样本太小（几十 token）时比值噪声极大（模板开销/特殊 token 占比高），不更新。
+_CAL_MIN_SAMPLE = 500
+
+
+def set_calibration_key(key: str):
+    """切换当前上下文的校准 key（通常是一次 Agent.run 的模型标识）。"""
+    return _calibration_key.set(str(key or "default"))
+
+
+def reset_calibration_key(token) -> None:
+    try:
+        _calibration_key.reset(token)
+    except ValueError:
+        pass
+
+
+def _factor() -> float:
+    key = _calibration_key.get()
+    if key == "default":
+        return _calibration
+    with _calibration_lock:
+        return _calibrations.get(key, 1.0)
+
+
+def _set_factor(value: float) -> None:
+    key = _calibration_key.get()
+    global _calibration
+    if key == "default":
+        _calibration = value
+    else:
+        with _calibration_lock:
+            _calibrations[key] = value
+
+
+def estimate_tokens(text: str) -> int:
+    """带校准系数的 token 估算（预算记账与 tok/s 显示的唯一入口）。"""
+    raw = estimate_tokens_raw(text)
+    if raw <= 0:
+        return 0
+    f = _factor()
+    if f == 1.0:
+        return raw
+    return max(1, int(raw * f))
+
+
+def calibrate_tokens(estimated_raw: int, actual: int) -> float:
+    """用一次真实 usage 校准（滑动平均），返回更新后的系数。"""
+    if estimated_raw < _CAL_MIN_SAMPLE or actual <= 0:
+        return _factor()
+    ratio = min(_CAL_MAX, max(_CAL_MIN, actual / estimated_raw))
+    with _calibration_lock:
+        updated = _factor() * 0.7 + ratio * 0.3
+        _set_factor(updated)
+        return updated
+
+
+def calibration_factor() -> float:
+    return _factor()
 
 
 @dataclass

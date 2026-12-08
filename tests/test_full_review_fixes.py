@@ -131,6 +131,24 @@ class _StubRegistry:
     session = None
 
 
+def test_code_run_isolated_subprocess_hard_timeout_and_guard(tmp_path):
+    """isolated=true：独立子进程执行 + 硬超时强杀 + 工作区外写护栏。"""
+    from agent.config import AgentConfig
+    from agent.tools.code_run import CodeRunTool
+
+    tool = CodeRunTool()
+    tool.bind(AgentConfig(workspace=str(tmp_path)), _StubRegistry())
+    ok = tool.run(code="print('ISOLATED_OK')", isolated=True)
+    assert ok.success and "ISOLATED_OK" in ok.output
+    timed = tool.run(code="import time; time.sleep(30)", timeout=1,
+                     isolated=True)
+    assert not timed.success and "timed out" in (timed.error or "")
+    blocked = tool.run(code="open('/tmp/evil-code-run-isolated', 'w').write('x')",
+                       isolated=True)
+    assert not blocked.success
+    assert "PermissionError" in (blocked.error or "") + (blocked.output or "")
+
+
 def test_code_run_guard_rejects_non_path_open(tmp_path):
     """open(1.5, 'w') → 明确的 TypeError 提示，而不是被 realpath("") 绕过后炸底层。"""
     from agent.config import AgentConfig

@@ -51,7 +51,10 @@ _MCP_SAFE_ENV = (
 # tools/call 的下限超时（秒）。握手/枚举用实例的 timeout（默认 30s）足够，
 # 但工具调用本身可能是构建、批量处理、爬取等长任务——共用 30s 会让长任务
 # 必然超时。fastmcp 的 Client 有全局 timeout，这里显式按调用覆盖。
-_TOOL_CALL_TIMEOUT = 300.0
+# 单次工具调用上限：旧实现强制 max(self.timeout, 300)，一次卡住的 MCP
+# 调用能占后台线程 5 分钟。现在尊重配置值并封顶 120s。
+_TOOL_CALL_TIMEOUT = 30.0
+_MAX_TOOL_CALL_TIMEOUT = 120.0
 
 # 关闭上下文的超时（秒）。挂起的 stdio server 不应让 stop() 无限期阻塞。
 _CLOSE_TIMEOUT = 5.0
@@ -602,7 +605,8 @@ class MCPClient:
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> str:
         """调用工具并返回文本内容（200K 截断；isError → MCPError）。"""
-        call_timeout = max(self.timeout, _TOOL_CALL_TIMEOUT)
+        call_timeout = max(_TOOL_CALL_TIMEOUT,
+                           min(float(self.timeout), _MAX_TOOL_CALL_TIMEOUT))
         result = self._rpc(
             # 在 coroutine 真正执行时才取 self._client：_rpc 里的
             # ensure_connected() 可能刚完成一次重连并替换了 client 实例。

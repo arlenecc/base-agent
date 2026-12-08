@@ -18,6 +18,20 @@ from typing import Any, Dict
 
 from .base import Tool, ToolResult
 
+# 排程是把“会话内授权”变成“无人值守授权”。file_tools.destructive=False
+# 只表示工作区锁定，不表示可以无人确认地写入/删除；这里按 op 显式补齐。
+_WRITE_OPS = {
+    "file_tools": frozenset({"write", "append", "modify", "patch",
+                             "delete", "move", "copy"}),
+    "rag_tools": frozenset({"ingest", "delete", "index"}),
+    "skill_tools": frozenset({"save", "delete"}),
+    "plan": frozenset({"create", "patch", "append", "clear"}),
+}
+_GRAPH_WRITE_ACTIONS = frozenset({
+    "create_entity", "delete_entity", "add_observations",
+    "create_relation", "clear",
+})
+
 _OP_HELP = (
     "可用 op：create（创建）/ list（查看）/ delete（删除）/ run_now（立即执行一次）"
     "/ pause（暂停）/ resume（恢复）。")
@@ -145,9 +159,55 @@ class ScheduleTool(Tool):
     }
     destructive = False
 
+    def should_confirm(self, args: Dict[str, Any]) -> bool:
+        """排程即授权：到点执行无人确认，风险必须前移到创建/立即执行时刻。
+
+        * ``kind=agent``：自然语言任务可执行任意工具链，一律确认；
+        * ``kind=tool``：目标工具自身要求确认、未知工具、工作区写/删 op
+          均要求确认；
+        * ``run_now``：调用方只传 task_id，无法在弹窗前解析真实任务内容，
+          保守要求确认。
+        """
+        op = str(args.get("op") or "").strip().lower()
+        if op not in ("create", "run_now"):
+            return False
+        if op == "run_now":
+            return True
+
+        kind = str(args.get("kind") or "").strip().lower()
+        if kind == "agent":
+            return True
+        if kind not in ("", "tool"):
+            return True
+
+        name = str(args.get("tool_name") or "")
+        tool_args = args.get("tool_args") or {}
+        if not name or not isinstance(tool_args, dict):
+            return True
+        reg = getattr(self, "_registry", None)
+        target = reg.get(name) if reg is not None else None
+        if target is None:
+            # 未知工具（可能尚未注册）保守要求确认
+            return True
+        if bool(getattr(target, "destructive", False)):
+            return True
+        try:
+            if bool(target.should_confirm(tool_args)):
+                return True
+        except Exception:
+            return True
+
+        op_value = str(tool_args.get("op") or "").strip().lower()
+        if op_value in _WRITE_OPS.get(name, frozenset()):
+            return True
+        if name == "long_memory" and op_value == "graph":
+            return str(tool_args.get("action") or "").strip().lower() in _GRAPH_WRITE_ACTIONS
+        return False
+
     def bind(self, config: Any, registry: Any) -> None:
-        # 不持有 registry：任务执行走 UI 注入的 SchedulerService（统一入口）。
-        pass
+        # 持有 registry 只用于排程时的风险判定；任务执行仍走 UI 注入的
+        # SchedulerService（统一入口），两者职责不同。
+        self._registry = registry
 
     def run(self, op: str = "", task_id: str = "", name: str = "",
             kind: str = "agent", cron: str = "", interval_minutes: Any = None,

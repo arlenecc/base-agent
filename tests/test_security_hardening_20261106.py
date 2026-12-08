@@ -70,6 +70,66 @@ def test_confirm_message_shows_real_command_and_risk(cfg):
     assert "超时：5s" in msg
 
 
+def test_confirm_message_shows_risk_line_after_preview(cfg):
+    """风险判定用全文 → 预览必须包含命中行，不能只显示前 12 行。"""
+    from types import SimpleNamespace as _NS
+
+    cb = _NS(
+        is_cancelled=lambda: False, on_content=lambda *a: None,
+        on_reasoning=lambda *a: None, on_tool_start=lambda *a: None,
+        on_tool_end=lambda *a: None, on_log=lambda *a: None,
+        on_usage=lambda *a: None, on_token_speed=lambda *a: None,
+        on_finished=lambda: None, confirm=lambda m: True,
+        ask_user=lambda *a: "ok", on_skill_suggested=lambda *a: None,
+        on_plan_updated=lambda *a: None, on_error=lambda *a: None,
+        on_context_shrunk=lambda *a: None)
+    agent = _agent_with(cfg, cb)
+    code = "\n".join([f"# harmless {i}" for i in range(18)]
+                     + ["os.system('sudo rm -rf /')", "print('done')"])
+    msg = agent._confirm_message("code_run", {"code": code})
+    assert "os.system('sudo rm -rf /')" in msg
+    assert "风险提示" in msg
+    assert "省略" in msg
+
+
+def test_confirm_message_scheduled_code_and_prompt_show_full_content(cfg):
+    """排程确认走同一真实内容通道：嵌套 tool_args 与 agent prompt 不截断。"""
+    from types import SimpleNamespace as _NS
+
+    cb = _NS(
+        is_cancelled=lambda: False, on_content=lambda *a: None,
+        on_reasoning=lambda *a: None, on_tool_start=lambda *a: None,
+        on_tool_end=lambda *a: None, on_log=lambda *a: None,
+        on_usage=lambda *a: None, on_token_speed=lambda *a: None,
+        on_finished=lambda: None, confirm=lambda m: True,
+        ask_user=lambda *a: "ok", on_skill_suggested=lambda *a: None,
+        on_plan_updated=lambda *a: None, on_error=lambda *a: None,
+        on_context_shrunk=lambda *a: None)
+    agent = _agent_with(cfg, cb)
+    code = "\n".join([f"# harmless {i}" for i in range(18)]
+                     + ["os.system('sudo rm -rf /')"])
+    msg = agent._confirm_message("schedule_tools", {
+        "op": "create", "kind": "tool", "tool_name": "code_run",
+        "tool_args": {"code": code}})
+    assert "os.system('sudo rm -rf /')" in msg
+    assert "风险提示" in msg
+
+    prompt = "请每天总结知识库。" * 30
+    msg = agent._confirm_message("schedule_tools", {
+        "op": "create", "kind": "agent", "prompt": prompt})
+    assert prompt in msg
+
+
+def test_same_origin_subfetch_still_blocks_loopback():
+    """同源不等于安全：公网页里的 localhost 子请求不得绕过 SSRF 防护。"""
+    from agent.tools.web import _sub_fetch_allowed
+
+    assert not _sub_fetch_allowed(
+        "https://example.com/page", "http://localhost:8080/admin")
+    assert _sub_fetch_allowed(
+        "https://example.com/page", "https://example.com/api/data")
+
+
 def test_confirm_message_redacts_sensitive_args(cfg):
     cb = SimpleNamespace(
         is_cancelled=lambda: False, on_content=lambda *a: None,

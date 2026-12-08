@@ -187,3 +187,26 @@ def risky_reason_code(code: str, workspace: str) -> Optional[str]:
     """代码命中的风险原因串（无则 None），供确认弹窗展示。"""
     rs = _code_risks(code, workspace)
     return "；".join(rs) if rs else None
+
+
+def risky_line_numbers(src: str, workspace: str, *, shell: bool = False) -> List[int]:
+    """命中的风险行号（1-based），供确认预览强制展示。
+
+    风险判定用全文，固定 head 预览会把危险语句藏在第 13 行之后；这里按
+    与判定同源的正则逐行复核，并把外部路径字面量所在行一并纳入预览。
+    """
+    text = src or ""
+    if shell:
+        patterns = (_SHELL_CTRL_RE, _PIPE_EXEC_RE, _GIT_FORCE_RE,
+                    _SHELL_VERB_RE, _SHELL_REDIRECT_RE,
+                    _SHELL_REDIRECT_VAR_RE)
+    else:
+        patterns = (_PY_CALL_RE, _PIPE_EXEC_RE, _GIT_FORCE_RE)
+    low_lines = [line.lower() for line in text.splitlines()]
+    hits: set[int] = set()
+    for idx, (line, low) in enumerate(zip(text.splitlines(), low_lines), 1):
+        if any(rx.search(low) for rx in patterns):
+            hits.add(idx)
+        if mentions_outside_path(line, workspace):
+            hits.add(idx)
+    return sorted(hits)

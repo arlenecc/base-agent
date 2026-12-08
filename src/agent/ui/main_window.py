@@ -17,6 +17,7 @@ with threading.Event so the worker blocks until the user answers.
 from __future__ import annotations
 
 import io
+import copy
 import logging
 import os
 import queue
@@ -1792,6 +1793,8 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
+        # 关窗竞态闸门：预加载线程 finish 后据此拒绝新建 worker / 发信号。
+        self._closing = False
         self.model_loaded.connect(self._on_model_loaded)
         self.warmup_status.connect(self._on_warmup_status)
         self.sched_result.connect(self._on_scheduled_result)
@@ -2112,12 +2115,8 @@ class MainWindow(QMainWindow):
         self.config.rag_ocr_tokenizer_path = tokenizer
         name = getattr(self.config, "rag_ocr_model_name",
                       "OvisOCR2-0.8B-MLX-4bit")
-        try:
-            self._gather_partitions()   # 防止陈旧 rag_partitions 覆盖新增分区行
-            self.config.save(CONFIG_PATH)
-        except Exception as e:
-            logger.warning("保存 OCR 配置失败: %s", e)
-            QMessageBox.warning(self, "保存失败", f"{type(e).__name__}: {e}")
+        self._gather_partitions()   # 防止陈旧 rag_partitions 覆盖新增分区行
+        if not self._save_config_or_warn():
             return
         try:
             from agent.rag import engine as _rag_engine_mod
@@ -2813,6 +2812,23 @@ class MainWindow(QMainWindow):
         mem_row.addStretch(1)
         adv_lay.addLayout(mem_row)
 
+        # RSI（递归自我改进）总开关：勾选=启用；取消=off（默认，零开销）。
+        # 点「应用配置」重建 Agent 后生效（rsi_mode → RSIManager 初始化）。
+        rsi_row = QHBoxLayout(); rsi_row.setSpacing(8)
+        self.rsi_enable_chk = QCheckBox("启用RSI")
+        self.rsi_enable_chk.setChecked(
+            str(getattr(self.config, "rsi_mode", "off") or "off").strip().lower()
+            != "off")
+        self.rsi_enable_chk.setToolTip(
+            "RSI（递归自我改进）：依据执行证据改进 harness（提示词/技能/规则），\n"
+            "改进经验沉淀进领域库；采纳写回 harness/ 目录（.bak + git 可回退）。\n"
+            "开启：任务失败信号时后台自动改进（受每日限额），也可显式触发；\n"
+            "关闭（默认）：不初始化 RSI，零开销。\n"
+            "点「应用配置」后生效。")
+        rsi_row.addWidget(self.rsi_enable_chk)
+        rsi_row.addStretch(1)
+        adv_lay.addLayout(rsi_row)
+
         # 将 RAG 能力以 MCP 工具形式对外暴露，供其它大模型应用对接使用。
         mcp_row = QHBoxLayout(); mcp_row.setSpacing(8)
         mcp_row.addWidget(QLabel("RAG MCP 服务"))
@@ -3251,7 +3267,13 @@ class MainWindow(QMainWindow):
         self.config.rag_mcp_port = port
         self.config.rag_mcp_enabled = True
         self._gather_partitions()   # 防止陈旧 rag_partitions 覆盖新增分区行
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            try:
+                self._rag_mcp_service.stop()
+            except Exception:
+                pass
+            self._refresh_rag_mcp_status()
+            return
         self._refresh_rag_mcp_status()
         host = "0.0.0.0" if scope == "lan" else "127.0.0.1"
         QMessageBox.information(self, "RAG MCP 服务", f"已启动：http://{host}:{port}/mcp/")
@@ -3260,7 +3282,15 @@ class MainWindow(QMainWindow):
         self._rag_mcp_service.stop()
         self.config.rag_mcp_enabled = False
         self._gather_partitions()   # 防止陈旧 rag_partitions 覆盖新增分区行
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            try:
+                self._rag_mcp_service.start(
+                    scope=str(getattr(self.config, "rag_mcp_scope", "localhost")),
+                    port=int(getattr(self.config, "rag_mcp_port", 8080)))
+            except Exception:
+                pass
+            self._refresh_rag_mcp_status()
+            return
         self._refresh_rag_mcp_status()
 
     def _refresh_rag_mcp_status(self) -> None:
@@ -3525,7 +3555,10 @@ class MainWindow(QMainWindow):
         """
         if worker is not None and worker is not self._worker:
             logger.info("忽略已被替换的旧 worker 的预热收尾信号")
+            self._trace_ui("warmup_done", accepted=False, stale=True)
             return
+        self._trace_ui("warmup_done", accepted=True,
+                       worker=id(worker) if worker is not None else 0)
         self._set_warming(False)
         # 预热完成 → 拉起启动期触发、排队中的 agent 定时任务。
         self._drain_pending_scheduled()
@@ -3582,8 +3615,14 @@ class MainWindow(QMainWindow):
             self.progress.setRange(0, 0)
 
         def _run():
+            t0 = time.monotonic()
+            self._trace_ui("model_load_start", label=label, key=key)
             try:
                 ensure()
+                if getattr(self, "_closing", False):
+                    return  # 窗口已关：不新建 worker，也不向已销毁 Bridge 发信号
+                self._trace_ui("model_load_end", label=label, key=key, ok=True,
+                               wall_s=round(time.monotonic() - t0, 3))
                 logger.info("%s 权重已预加载", label)
                 # 先置绿：权重加载成功即可标记模型可用，但**不代表可对话**——
                 # 最终态由 worker 的 warmup_done 给出。
@@ -3601,6 +3640,11 @@ class MainWindow(QMainWindow):
                         # 否则发送按钮会永久禁用。传 None 表示强制解锁。
                         self._bridge.warmup_done.emit(None)
             except Exception as e:  # 预加载失败不影响主流程，首次用时再报错
+                if getattr(self, "_closing", False):
+                    return
+                self._trace_ui("model_load_end", label=label, key=key, ok=False,
+                               wall_s=round(time.monotonic() - t0, 3),
+                               error=f"{type(e).__name__}: {e}")
                 logger.warning("%s 预加载失败: %s", label, e)
                 self.model_loaded.emit(key, False)
 
@@ -3658,7 +3702,8 @@ class MainWindow(QMainWindow):
         # 新填的路径/后端只进了内存、没写进 config.json——重启应用后丢失，
         # 且磁盘上存的是旧值，与内存不一致。
         self._gather_config_from_widgets()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
         # 仅重载主模型：保留已加载的辅助模型（不销毁权重、不动其按钮态）。
         # 若要同时换辅助模型路径，点「重新加载辅助模型」或「应用配置」。
         self._rebuild_agent(rebuild_aux=False)
@@ -3722,7 +3767,8 @@ class MainWindow(QMainWindow):
         # 先收集控件再保存（与 _on_load_main_model 同款修正：旧实现 save 在
         # gather 之前，新填的辅助模型路径不落盘，重启即丢）。
         self._gather_config_from_widgets()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
         old = getattr(self, "_aux_llm", None)
         if old is not None:
             try:
@@ -4146,6 +4192,9 @@ class MainWindow(QMainWindow):
             _dtopn if _dtopn in ("3", "5", "10") else "5")
         self.memory_system_chk.setChecked(
             bool(getattr(self.config, "memory_system_enabled", False)))
+        self.rsi_enable_chk.setChecked(
+            str(getattr(self.config, "rsi_mode", "off") or "off").strip().lower()
+            != "off")
         self._sync_rag_mode_controls()
         # 检索阅读模式（ColBERT）：是否启用由检索模式决定，无独立开关。
         self.reading_quant_combo.setCurrentText(
@@ -4353,7 +4402,8 @@ class MainWindow(QMainWindow):
         # 用户加完行直接关闭/重启时新行丢失。名称保持留空（用户可见待填），
         # _gather_partitions 会对「有路径无名称」的行自动用目录名兜底持久化。
         self._gather_partitions()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
 
     def _on_pick_partition_path(self, row: Dict[str, Any]) -> None:
         d = QFileDialog.getExistingDirectory(
@@ -4423,7 +4473,8 @@ class MainWindow(QMainWindow):
         first = self._partition_rows[0]
         self._enforce_partition_constraints(first)
         self._gather_partitions()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
         self._apply_partitions()  # 用落盘后的归一配置重建行区（默认标记归位）
         self._append_log("✅ 分区配置已更新并保存")
 
@@ -4439,7 +4490,8 @@ class MainWindow(QMainWindow):
             return
         # 行内同步前先落盘分区配置：新增/改名后立即同步也不会在重启后丢失
         self._gather_partitions()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
         self._on_sync_knowledge(force=False, partition=name or None,
                                 partition_path=path)
 
@@ -4520,6 +4572,22 @@ class MainWindow(QMainWindow):
         path_edit.setVisible(not is_fastembed)
 
     def _gather_config_from_widgets(self) -> None:
+        """收集为**新配置快照**：运行中的 Agent/后台任务继续持有旧对象。
+
+        旧实现逐字段改写 ``self.config``，正在执行的回合、RSI 后台会话、
+        摘要调度器持有的都是同一对象，会在一次工具调用前后看到半更新配置。
+        """
+        previous = self.config
+        self._config_before_gather = previous
+        self.config = copy.copy(previous)
+        try:
+            self._gather_config_from_widgets_impl()
+        except Exception:
+            self.config = previous
+            self._config_before_gather = None
+            raise
+
+    def _gather_config_from_widgets_impl(self) -> None:
         # 分区行最先收集：会回写 knowledge_base 镜像（= 默认分区源目录），
         # 后续所有 knowledge_base_edit 读取点拿到的是最新分区状态。
         self._gather_partitions()
@@ -4685,6 +4753,15 @@ class MainWindow(QMainWindow):
         self.config.rag_reading_mode_enabled = (
             self.config.rag_mode == "fast")
         self.config.memory_system_enabled = self.memory_system_chk.isChecked()
+        # RSI 总开关：勾选=启用（config.json 手调的 auto/on 原样保留，此前为
+        # off 则补 auto=失败信号触发 + 显式指令）；取消=off（零开销）。
+        _rsi_prev = str(
+            getattr(self.config, "rsi_mode", "off") or "off").strip().lower()
+        if self.rsi_enable_chk.isChecked():
+            self.config.rsi_mode = (
+                _rsi_prev if _rsi_prev in ("auto", "on") else "auto")
+        else:
+            self.config.rsi_mode = "off"
         self.config.rag_embed_background = self.embed_bg_chk.isChecked()
         self.config.rag_reading_quant_bits = (
             2 if "2" in self.reading_quant_combo.currentText() else 4)
@@ -4806,6 +4883,8 @@ class MainWindow(QMainWindow):
                 getattr(self.config, "rag_ocr_engine", "mlx-vlm"),
                 getattr(self.config, "rag_ocr_model_name", "OvisOCR2-0.8B-MLX-4bit"),
                 getattr(self.config, "rag_ocr_model_path", ""),
+                getattr(self.config, "rag_ocr_mmproj_path", ""),
+                getattr(self.config, "rag_ocr_tokenizer_path", ""),
             )
             from agent.rag.docling_parser import set_ocr_scale_config
             set_ocr_scale_config(
@@ -4917,6 +4996,33 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # config actions
     # ------------------------------------------------------------------
+    def _save_config_or_warn(self) -> bool:
+        """配置落盘失败必须可见，并回滚内存快照，避免“显示成功但未保存”。"""
+        snapshot = getattr(self, "_config_before_gather", None)
+        if snapshot is None:
+            snapshot = copy.deepcopy(self.config)
+        try:
+            self.config.save(CONFIG_PATH)
+            self._config_before_gather = None
+            return True
+        except Exception as e:
+            self.config = snapshot
+            self._config_before_gather = None
+            logger.warning("保存配置失败: %s", e)
+            QMessageBox.warning(self, "保存失败", f"{type(e).__name__}: {e}")
+            return False
+
+    def _trace_ui(self, event: str, **fields) -> None:
+        """UI 生命周期事件进同一条 trace 流（旁路，绝不影响 UI）。"""
+        try:
+            from ..trace import get_tracer
+            get_tracer(
+                self.config.workspace,
+                bool(getattr(self.config, "trace_enabled", True)),
+            ).emit(event, **fields)
+        except Exception:
+            pass
+
     def _on_apply_config(self) -> None:
         # Guard: if the agent is currently running, rebuilding would shut down
         # the old agent's tools/MCP/httpx mid-execution, causing the running
@@ -4939,7 +5045,11 @@ class MainWindow(QMainWindow):
         # 先收集控件再保存：旧实现先 save 再 rebuild（rebuild 内部才 gather），
         # 新填的配置不写盘，重启后回旧值。
         self._gather_config_from_widgets()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
+        self._trace_ui("config_apply", model=self.config.model,
+                       base_url=self.config.base_url,
+                       rag_mode=self.config.rag_mode)
         self._rebuild_agent()
         self._append_log(f"[cfg] applied: {self.config.base_url} model={self.config.model}")
         self.status_label.setText("配置已应用")
@@ -4982,7 +5092,8 @@ class MainWindow(QMainWindow):
         name = (row.get("name_edit").text().strip()
                 if row.get("name_edit") is not None else "")
         self._gather_partitions()
-        self.config.save(CONFIG_PATH)
+        if not self._save_config_or_warn():
+            return
         self._dedup_vectors_impl(partition=name or None)
 
     def _dedup_vectors_impl(self, partition: Optional[str] = None) -> None:
@@ -6245,6 +6356,8 @@ class MainWindow(QMainWindow):
             return ToolResult(False, error="Agent 未就绪（应用启动/重建中），本次任务跳过")
         if getattr(self, "_sync_active", False):
             return ToolResult(False, error="知识同步进行中（主/辅模型已卸载），本次任务跳过")
+        if getattr(self, "_busy", False) or getattr(self, "_warming", False):
+            return ToolResult(False, error="主对话/模型加载进行中，工具任务本次跳过（避免并发写同一资源）")
         return agent.tools.execute(name, args)
 
     def _on_scheduled_result(self, name: str, text: str) -> None:
@@ -6625,6 +6738,15 @@ class MainWindow(QMainWindow):
         3. wait() with a timeout; if it doesn't finish, terminate() as a last
            resort — unsafe, but safer than the crash.
         """
+        # --- 关窗竞态闸门：先置位，再等预加载线程收尾。预加载线程在 ensure()
+        # 后会检查该标志，因此不会在 closeEvent 之后新建 worker / 发信号。
+        self._closing = True
+        for t in list(getattr(self, "_preload_threads", {}).values()):
+            try:
+                if t.is_alive():
+                    t.join(timeout=5.0)
+            except RuntimeError:
+                pass
         # --- 先关配置/日志窗口：它们会把各自面板移回隐藏宿主。否则主窗口销毁时
         # 会连带销毁作为子窗口的对话框，而面板是对话框的子控件 —— 主窗口仍持有
         # 的引用会变成指向已释放 C++ 对象的悬空引用。
@@ -6747,15 +6869,6 @@ class MainWindow(QMainWindow):
             except RuntimeError:
                 pass
         self._orphan_workers = []
-        # --- 预加载 daemon 线程：注释（_preload_client）一直承诺 join，实现
-        # 没做。它们只做权重加载（无子进程/锁风险），join 最多等 5s，避免
-        # 进程退出时 daemon 线程被强杀丢掉加载完成的落盘/状态写入。
-        for t in list(getattr(self, "_preload_threads", {}).values()):
-            try:
-                if t.is_alive():
-                    t.join(timeout=5.0)
-            except RuntimeError:
-                pass
         # --- Release agent resources: MCP subprocesses, httpx client, RAG.
         # 线程被 terminate() 强杀时，它可能正持有这些子系统内部的锁，此处
         # 任何取锁操作都会永久阻塞 → 直接跳过，交给进程退出时由 OS 回收
@@ -6839,6 +6952,11 @@ class MainWindow(QMainWindow):
             if handler is _LOG_HANDLER:
                 globals()["_LOG_HANDLER"] = None
             self._log_handler = None
+        try:
+            from ..trace import close_all as _close_all_tracers
+            _close_all_tracers()
+        except Exception:
+            pass
         super().closeEvent(event)
 
 

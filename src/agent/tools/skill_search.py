@@ -623,6 +623,9 @@ class SkillSaveTool(Tool):
 class SkillToolsTool(_FanoutTool):
     """技能统一门面：op 分发到 search / load / semantic_search / save。"""
 
+    # 只读 op 可并发；写 op 由 dispatcher 的 _PARALLEL_SAFE_OPS 排除。
+    parallel_safe = True
+
     name = "skill_tools"
     description = (
         "Unified skill operations. op one of:\n"

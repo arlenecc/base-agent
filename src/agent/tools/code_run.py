@@ -27,6 +27,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -35,7 +36,7 @@ import traceback
 from typing import Any, Dict, List, Optional
 
 from ..config import AgentConfig
-from .base import Tool, ToolRegistry, ToolResult
+from .base import Tool, ToolRegistry, ToolResult, current_cancel_check
 from .risk import is_risky_code
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,10 @@ _MAX_STREAM_CHARS = 200_000
 _leaked_threads: List[threading.Thread] = []
 _leaked_threads_lock = threading.Lock()
 _MAX_TRACKED_LEAKED = 10
+
+# cwd / stdout / stderr 是进程级全局状态，多场 in-process code_run 必须串行
+# 进入这段窗口；isolated 子进程模式不占用它。
+_EXEC_GLOBAL_LOCK = threading.RLock()
 
 # ---------------------------------------------------------------------------
 # io.open / os.open 写护栏（2026-10-21 修复护栏绕过）
@@ -156,6 +161,157 @@ def _install_io_os_write_guard() -> None:
         _io_os_guard_installed = True
         # 注意：不包装 os.fdopen——fd 只能来自已护栏的 os.open / socket /
         # 继承的 0/1/2，路径级检查对它无意义；fdopen(1, "w") 是合法网络惯用法。
+
+# ---------------------------------------------------------------------------
+# 子进程登记（取消 / 超时后回收用户代码 spawn 的子进程）
+#
+# worker 线程无法被强杀，但用户代码 spawn 出去的子进程（pip install、dev
+# server、tail -f）完全可以——不回收的话，取消对话后它们继续跑，副作用照常
+# 落地（写文件、占端口、发请求）。与 io/os.open 护栏同样的约束：模块属性只能
+# 进程级包装，用线程局部标志判断调用是否来自 code_run worker。
+#
+# 强制 ``start_new_session=True``：子进程独立进程组，回收时 killpg 不会打到
+# 主进程自己。限制：worker 内部**再开线程**spawn 的子进程拿不到 TLS 标志，
+# 不在登记范围内（与写护栏同样的已知缺口）。
+# ---------------------------------------------------------------------------
+_PROC_TLS = threading.local()
+_popen_guard_installed = False
+_popen_guard_lock = threading.Lock()
+
+
+def _install_popen_guard() -> None:
+    """进程级安装一次 subprocess.Popen 包装（幂等，线程安全）。"""
+    global _popen_guard_installed
+    if _popen_guard_installed:
+        return
+    with _popen_guard_lock:
+        if _popen_guard_installed:
+            return
+        _real_popen = subprocess.Popen
+
+        def _guarded_popen(*a, **kw):
+            sink = getattr(_PROC_TLS, "sink", None)
+            if sink is None:
+                return _real_popen(*a, **kw)
+            kw.setdefault("start_new_session", True)
+            proc = _real_popen(*a, **kw)
+            lock = getattr(_PROC_TLS, "sink_lock", None)
+            if lock is None:
+                sink.add(proc)
+            else:
+                with lock:
+                    sink.add(proc)
+            return proc
+
+        _guarded_popen._code_run_guard = True  # type: ignore[attr-defined]
+        subprocess.Popen = _guarded_popen      # type: ignore[assignment]
+        _popen_guard_installed = True
+
+
+# ---------------------------------------------------------------------------
+# 文件系统拓扑护栏：os.remove / rename / symlink / shutil.rmtree 等
+#
+# open 护栏只覆盖“写文件内容”，不覆盖“改文件系统拓扑”。两步绕过示例：
+#   os.symlink("/etc/cron.d/x", "pwn")   # 用户确认过外部路径
+#   os.remove("pwn")                     # 只有工作区内相对路径，零确认
+# 这里按 realpath 检查被操作的路径（含 symlink 目标）必须落在工作区内。
+# 与 io/os.open 护栏一样，进程级包装 + 线程局部开关，只影响 code_run worker。
+# ---------------------------------------------------------------------------
+_PATH_OP_TLS = threading.local()
+_path_op_guard_installed = False
+_path_op_guard_lock = threading.Lock()
+
+_SRC_MUST_BE_INSIDE = frozenset({
+    "remove", "unlink", "rmdir", "removedirs", "rename", "replace",
+    "rmtree", "move", "truncate", "chmod", "chown",
+})
+_TWO_PATH_OPS = frozenset({
+    "rename", "replace", "symlink", "link", "move", "copy", "copy2",
+    "copytree",
+})
+_LINK_OPS = frozenset({"symlink", "link"})
+
+
+def _ensure_inside_workspace(ws: str, path: Any) -> None:
+    if path is None or isinstance(path, int):
+        return
+    try:
+        resolved = os.path.realpath(os.fspath(path))
+    except (TypeError, ValueError, OSError):
+        return
+    if resolved != ws and not resolved.startswith(ws + os.sep):
+        raise PermissionError(f"Refusing filesystem operation outside workspace: {path}")
+
+
+def _install_path_op_guard() -> None:
+    """进程级安装一次拓扑操作护栏（幂等，线程安全）。"""
+    global _path_op_guard_installed
+    if _path_op_guard_installed:
+        return
+    with _path_op_guard_lock:
+        if _path_op_guard_installed:
+            return
+        specs = (
+            (os, ("remove", "unlink", "rmdir", "removedirs", "rename",
+                  "replace", "symlink", "link", "truncate", "chmod", "chown",
+                  "mkdir", "makedirs")),
+            (shutil, ("rmtree", "move", "copy", "copy2", "copytree")),
+        )
+        for mod, names in specs:
+            for name in names:
+                orig = getattr(mod, name, None)
+                if not callable(orig):
+                    continue
+
+                def _make_guard(original=orig, op=name):
+                    def _guarded(*args, **kwargs):
+                        guard = getattr(_PATH_OP_TLS, "guard", None)
+                        if guard is None:
+                            return original(*args, **kwargs)
+                        paths = []
+                        if args:
+                            paths.append(args[0])
+                        if op in _TWO_PATH_OPS and len(args) > 1:
+                            paths.append(args[1])
+                        for key in ("path", "src", "source", "top", "target",
+                                    "link", "dst", "destination"):
+                            if key in kwargs:
+                                paths.append(kwargs[key])
+                        # 破坏性操作的源与常规目标都必须在工作区内；
+                        # symlink/link 的“目标”也必须落在工作区内，否则
+                        # 可以先建外部链接、再用工作区内相对路径越界写。
+                        for p in paths:
+                            if op in _SRC_MUST_BE_INSIDE or op in _LINK_OPS:
+                                guard(p)
+                            elif p is paths[-1]:
+                                guard(p)
+                        return original(*args, **kwargs)
+
+                    _guarded._code_run_guard = True  # type: ignore[attr-defined]
+                    return _guarded
+
+                setattr(mod, name, _make_guard())
+        _path_op_guard_installed = True
+
+
+def _kill_spawned_procs(procs: "set", lock: threading.Lock) -> int:
+    """回收本场 code_run 登记的子进程（整组 SIGTERM → SIGKILL）。"""
+    if not procs:
+        return 0
+    from .shell_run import _kill_process_group
+    with lock:
+        snapshot = list(procs)
+        procs.clear()
+    killed = 0
+    for proc in snapshot:
+        try:
+            if proc.poll() is None:
+                _kill_process_group(proc)
+                killed += 1
+        except Exception as e:  # pragma: no cover - 回收失败不应影响主流程
+            logger.warning("code_run: 回收子进程失败: %s", e)
+    return killed
+
 
 # ---------------------------------------------------------------------------
 # 进程级「真实 stdout/stderr」缓存（延迟恢复用）
@@ -289,14 +445,17 @@ class CodeRunTool(Tool):
         "This is the capability core: anything not covered by a dedicated tool can "
         "be done here. For system commands / CLI tools prefer shell_run "
         "(or call it from here via subprocess). "
-        f"Killed after {int(_DEFAULT_TIMEOUT)}s unless overridden."
+        f"Killed after {int(_DEFAULT_TIMEOUT)}s unless overridden. "
+        "Set isolated=true for untrusted/long code: runs in a fresh subprocess "
+        "with a hard timeout kill and no shared process state (slightly slower)."
     )
     destructive = True
     parameters = {
         "type": "object",
         "properties": {
             "code": {"type": "string", "description": "Python source to execute."},
-            "timeout": {"type": "number", "description": f"Timeout in seconds (default {int(_DEFAULT_TIMEOUT)})."},
+            "timeout": {"type": "number", "description": f"Timeout in seconds (default {int(_DEFAULT_TIMEOUT)}, clamped to [1,600])."},
+            "isolated": {"type": "boolean", "description": "Run in a fresh subprocess with hard timeout kill (safer, no shared process state). Default false."},
         },
         "required": ["code"],
     }
@@ -322,13 +481,97 @@ class CodeRunTool(Tool):
         return is_risky_code(str((args or {}).get("code", "")),
                              self.config.workspace)
 
+    def _run_isolated(self, code: Any, timeout: Optional[float]) -> ToolResult:
+        """在独立子进程里执行，硬超时强杀（真正的隔离模式）。
+
+        子进程天然隔离 cwd / sys.stdout / 全局 import 状态；写护栏用一个
+        精简的 sitecustomize 注入（仅拦工作区外的 open 写入），网络/pip
+        仍可用。取消时 kill 整个进程组，不留泄漏线程。
+        """
+        import textwrap
+
+        if not isinstance(code, str):
+            code = str(code)
+        try:
+            t = float(timeout if timeout is not None else _DEFAULT_TIMEOUT)
+        except (TypeError, ValueError):
+            t = float(_DEFAULT_TIMEOUT)
+        t = max(_MIN_TIMEOUT, min(_MAX_TIMEOUT, t))
+        ws = os.path.realpath(self.config.workspace)
+
+        bootstrap = textwrap.dedent(f"""
+            import io, os, builtins, sys
+            WS = {ws!r}
+            _real_open = io.open
+            def _guard(file, mode='r', *a, **kw):
+                if any(c in str(mode) for c in 'wax+'):
+                    p = os.path.realpath(os.fspath(file))
+                    if not (p == WS or p.startswith(WS + os.sep)):
+                        raise PermissionError('code_run: write outside workspace: ' + p)
+                return _real_open(file, mode, *a, **kw)
+            io.open = _guard
+            builtins.open = _guard
+            os.chdir(WS)
+            exec(compile({code!r}, '<code_run>', 'exec'), {{'__name__': '__main__'}})
+        """)
+        try:
+            cp = subprocess.run(
+                [sys.executable, "-I", "-c", bootstrap],
+                cwd=ws, capture_output=True, text=True, timeout=t,
+                start_new_session=True,
+            )
+            out, err, rc = cp.stdout, cp.stderr, cp.returncode
+        except subprocess.TimeoutExpired as e:
+            out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+            err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+            return ToolResult(False, error=(
+                f"code_run isolated timed out after {t:g}s (process killed)\n"
+                + (out + ("\n[stderr]\n" + err if err else ""))[:2000]))
+        except OSError as e:
+            return ToolResult(False, error=f"code_run isolated launch failed: {e}")
+        # 走统一的输出处理（hint / 日志 / rules 注入）
+        from .output_processor import process_output, render_for_model
+        meta = process_output(ws, "<code_run_isolated>", out, err, rc,
+                              t, kind="code")
+        rendered = render_for_model(meta)
+        return ToolResult(rc == 0,
+                          output=rendered,
+                          error="" if rc == 0 else (
+                              err.strip()[:400] or f"exit {rc}"))
+
     def _cancel_checker(self):
-        """协作式取消探针（UI「终止对话」）。拿不到 callbacks 时恒 False。"""
+        """协作式取消探针：宏工具注册表的 ContextVar + UI callbacks 双源。"""
+        checks = []
+        ctx_fn = current_cancel_check()
+        if callable(ctx_fn):
+            checks.append(ctx_fn)
         cb = getattr(self.registry, "callbacks", None)
         fn = getattr(cb, "is_cancelled", None)
-        return fn if callable(fn) else (lambda: False)
+        if callable(fn):
+            checks.append(fn)
+        if not checks:
+            return lambda: False
 
-    def run(self, code: str, timeout: Optional[float] = None) -> ToolResult:
+        def _any_cancelled() -> bool:
+            for check in checks:
+                try:
+                    if check():
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        return _any_cancelled
+
+    def run(self, code: str, timeout: Optional[float] = None,
+            isolated: bool = False) -> ToolResult:
+        if isolated:
+            return self._run_isolated(code, timeout)
+        # in-process 模式会改 cwd / sys.stdout / sys.stderr，必须串行进入窗口。
+        with _EXEC_GLOBAL_LOCK:
+            return self._run_in_process(code, timeout)
+
+    def _run_in_process(self, code: str, timeout: Optional[float]) -> ToolResult:
         import builtins as _b
 
         # Tolerate non-string `code` (some models emit a number or a list).
@@ -351,6 +594,12 @@ class CodeRunTool(Tool):
         # 进程级 io.open / os.open 包装（只装一次）；本线程的护栏经 TLS 生效，
         # 见 _install_io_os_write_guard 注释。int fd 放行（subprocess 管道）。
         _install_io_os_write_guard()
+        # 进程级 subprocess.Popen 包装：登记本场 spawn 的子进程，取消/超时回收。
+        _install_popen_guard()
+        # 进程级文件系统拓扑护栏：os.remove/rename/symlink/shutil.rmtree 等。
+        _install_path_op_guard()
+        _spawned: "set" = set()
+        _spawned_lock = threading.Lock()
         # 命名空间 builtins.open 护栏：拒绝 int fd（旧行为，防 open(3) 绕过）
         _guard_open = _make_write_guard(ws, _real_open, reject_int_fd=True)
         # 线程局部护栏（io.open / os.open 用）：int fd 放行
@@ -383,6 +632,9 @@ class CodeRunTool(Tool):
             # 进程级包装据此决定是否拦截（见 _install_io_os_write_guard）。
             # 必须在 worker 线程内设置：TLS 是线程绑定的，主线程设了不算。
             _IO_OS_GUARD_TLS.guard = _write_guard
+            _PATH_OP_TLS.guard = lambda path: _ensure_inside_workspace(ws, path)
+            _PROC_TLS.sink = _spawned
+            _PROC_TLS.sink_lock = _spawned_lock
             try:
                 # os.chdir / sys.stdout 替换是**进程级**全局状态，不是线程级的：
                 # 执行期间其它线程的相对路径与 print 都会受影响。这里接受这段
@@ -469,10 +721,13 @@ class CodeRunTool(Tool):
         if cancelled:
             partial = _partial_output()
             _cancel_evt.set()
+            killed = _kill_spawned_procs(_spawned, _spawned_lock)
             _close_buffers()
             # 泄漏线程仍在跑：延迟恢复全局流，让它撞 ValueError 退出。
             _schedule_stream_restore((out, err))
             msg = "用户取消了对话，代码执行被中断（killed）"
+            if killed:
+                msg += f"；已回收 {killed} 个子进程"
             log_note = _log_partial(ws, partial, "cancelled")
             if partial.strip():
                 msg += f"\n[取消前已产生的输出]\n{partial[-3000:]}"
@@ -484,6 +739,9 @@ class CodeRunTool(Tool):
             # Signal cooperative cancellation so the worker can exit when
             # it next checks `_cancelled()`. Track the leaked thread.
             _cancel_evt.set()
+            #
+            # 子进程必须回收：worker 线程停不下来，但它 spawn 的进程可以。
+            killed = _kill_spawned_procs(_spawned, _spawned_lock)
             #
             # 缓冲区必须 close（而不是留着让泄漏线程继续写）：
             # 全局 stdout/stderr 此刻仍指向这两个缓冲，close 后泄漏线程的
@@ -507,6 +765,8 @@ class CodeRunTool(Tool):
                     leaked_count,
                 )
             msg = f"Code execution timed out after {timeout:.0f}s（timeout/killed，非代码逻辑错误）"
+            if killed:
+                msg += f"；已回收 {killed} 个子进程"
             log_note = _log_partial(ws, partial, "timeout")
             if partial.strip():
                 tail = partial[-3000:]

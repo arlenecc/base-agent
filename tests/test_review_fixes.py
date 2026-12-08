@@ -239,19 +239,35 @@ def test_extract_facts_normalizes_malformed_graph():
         "entities": [
             "a bare string entity",                      # 非法 → 跳过
             {"name": "Postgres", "type": "tool", "observations": [
-                "good", 123, None, "  "]},               # 混入非 str → 收敛
+                "good [source:T1/tool1]", 123, None, "  "]},  # 混入非 str → 收敛
             {"type": "tool", "observations": ["x"]},     # 缺 name → 跳过
         ],
         "relations": [
             "garbage",                                    # 非法 → 跳过
             {"source": "A", "target": "B"},               # 缺 label → 跳过
-            {"source": "A", "target": "B", "label": "uses"},
+            {"source": "A", "target": "B", "label": "uses [source:T1/tool1]"},
         ],
     })
-    data = extract_facts_via_llm(_ScriptLLM(raw), "对话内容" * 10)
+    data = extract_facts_via_llm(_ScriptLLM(raw), "[T1/tool1] 对话内容" * 10)
     assert [e["name"] for e in data["entities"]] == ["Postgres"]
-    assert data["entities"][0]["observations"] == ["good", "123"]
-    assert data["relations"] == [{"source": "A", "target": "B", "label": "uses"}]
+    # 无 source 锚点的 "123" 即使类型合法也不落库（No Execution, No Memory）
+    assert data["entities"][0]["observations"] == ["good [source:T1/tool1]"]
+    assert data["relations"] == [
+        {"source": "A", "target": "B", "label": "uses [source:T1/tool1]"}]
+
+
+def test_extract_facts_rejects_unsourced_observations():
+    """没有可回指工具锚点的 observation 不得进入长期记忆。"""
+    from agent.graph_memory import extract_facts_via_llm
+
+    raw = json.dumps({
+        "entities": [{"name": "Project", "type": "project", "observations": [
+            "已确认 [source:T1/tool1]", "无来源", "幽灵 [source:T9/tool9]"]}],
+        "relations": [],
+    })
+    data = extract_facts_via_llm(
+        _ScriptLLM(raw), "[T1/tool1] call rag_tools: status")
+    assert data["entities"][0]["observations"] == ["已确认 [source:T1/tool1]"]
 
 
 # ---------------------------------------------------------------------------

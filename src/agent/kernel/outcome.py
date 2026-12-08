@@ -86,6 +86,8 @@ class LLMResponse:
     # 它是双视图历史的第二视图：保存进 TurnRecord 后，MLX 后端用它把历史
     # assistant 消息重建回生成时的逐 token 序列，跨轮 KV 才对得上前缀。
     raw_content: str = ""
+    # 流在未收到 [DONE] 时结束：内容可能半截，内核必须重试或显式提示。
+    truncated: bool = False
 
     @property
     def has_calls(self) -> bool:

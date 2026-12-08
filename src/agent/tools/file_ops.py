@@ -7,7 +7,9 @@ import shutil
 import tempfile
 
 from ..config import AgentConfig
-from .base import Tool, ToolRegistry, ToolResult, _FanoutTool
+from .base import (
+    Tool, ToolRegistry, ToolResult, _FanoutTool, raise_if_cancelled,
+)
 
 # file_read 单次返回的最大字符数。模型把一次 file_read 的输出原样放进上下文，
 # 没有上限的话一个几 GB 的日志/数据文件就能撑爆内存和模型窗口。与 shell_run
@@ -217,6 +219,7 @@ class FileWriteTool(_FileTool):
     }
 
     def run(self, path: str, content: str) -> ToolResult:
+        raise_if_cancelled()
         try:
             full = self._resolve(path)
         except PermissionError as e:
@@ -282,6 +285,7 @@ class FileAppendTool(_FileTool):
     }
 
     def run(self, path: str, content: str) -> ToolResult:
+        raise_if_cancelled()
         try:
             full = self._resolve(path)
         except PermissionError as e:
@@ -320,6 +324,7 @@ class FileModifyTool(_FileTool):
     }
 
     def run(self, path: str, old: str, new: str, replace_all: bool = False) -> ToolResult:
+        raise_if_cancelled()
         # 与 rag_ingest(force) / checkpoint(persist) 一致：字符串 "false" 是
         # 真值，旧实现会把它当 True 全量替换整份文件。
         if isinstance(replace_all, str):
@@ -496,6 +501,7 @@ class FileDeleteTool(_FileTool):
     }
 
     def run(self, path: str) -> ToolResult:
+        raise_if_cancelled()
         try:
             full = self._resolve(path)
         except PermissionError as e:
@@ -532,6 +538,7 @@ class FileMoveTool(_FileTool):
     }
 
     def run(self, source: str, destination: str) -> ToolResult:
+        raise_if_cancelled()
         try:
             src = self._resolve(source)
             dst = self._resolve(destination)
@@ -567,6 +574,7 @@ class FileCopyTool(_FileTool):
     }
 
     def run(self, source: str, destination: str) -> ToolResult:
+        raise_if_cancelled()
         try:
             src = self._resolve(source)
             dst = self._resolve(destination)
@@ -701,7 +709,10 @@ class FileToolsTool(_FanoutTool):
         "- delete(path): delete a file or directory (irreversible)\n"
         "- move(source, destination): move/rename\n"
         "- copy(source, destination): copy file or directory\n"
-        "- search(query, path?, file_pattern?, case_sensitive?, max_results?): grep contents"
+        "- search(query, path?, file_pattern?, case_sensitive?, max_results?): grep contents\n"
+        "In each signature, arguments marked ? are optional and all others are "
+        "required for that op. Pass only arguments belonging to the selected "
+        "op; mixing parameters from other ops is rejected."
     )
     destructive = False
     parameters = {

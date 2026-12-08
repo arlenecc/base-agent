@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -35,6 +36,23 @@ _MISFIRE_GRACE_SECONDS = 300
 
 class SchedulerError(ValueError):
     """任务参数/状态错误（工具层直接把它转成给模型看的错误文案）。"""
+
+
+def _execution_payload(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """任务里真正决定“到点做什么”的字段（不含触发规则/状态/展示名）。"""
+    return {
+        "kind": spec.get("kind"),
+        "prompt": spec.get("prompt"),
+        "tool_name": spec.get("tool_name"),
+        "tool_args": spec.get("tool_args") or {},
+    }
+
+
+def _execution_fingerprint(spec: Dict[str, Any]) -> str:
+    """创建时确认过的内容指纹；执行前复核，防止持久化任务被旁路改写。"""
+    payload = json.dumps(_execution_payload(spec), ensure_ascii=False,
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _now_iso() -> str:
@@ -424,12 +442,14 @@ class SchedulerService:
                 "prompt": prompt,
                 "tool_name": tool_name,
                 "tool_args": dict(tool_args or {}),
+                "auth_fingerprint": "",
                 "enabled": True,
                 "created_at": _now_iso(),
                 "last_run_at": "",
                 "last_status": "",
                 "last_result": "",
             }
+            spec["auth_fingerprint"] = _execution_fingerprint(spec)
             self._jobs[job_id] = spec
             try:
                 self._add_job_locked(self._sched, spec)
@@ -548,6 +568,20 @@ class SchedulerService:
             return
         started = _now_iso()
         status, text = "ok", ""
+        expected = _execution_fingerprint(spec)
+        if str(spec.get("auth_fingerprint") or "") != expected:
+            text = "任务内容校验失败（执行内容在创建后被改写），已拒绝执行；请删除后重新创建。"
+            status = "error"
+            logger.warning("scheduler job %s fingerprint mismatch; refused", job_id)
+            self._notify_result(str(spec.get("name") or job_id), text)
+            with self._lock:
+                cur = self._jobs.get(job_id)
+                if cur is not None:
+                    cur["last_run_at"] = started
+                    cur["last_status"] = status
+                    cur["last_result"] = text[:500]
+                    self._save_locked()
+            return
         try:
             if spec.get("kind") == "agent":
                 if self._agent_submitter is None:
@@ -709,6 +743,10 @@ class SchedulerService:
                     logger.warning("scheduler: 跳过损坏任务 %r: %s",
                                    item.get("name"), e)
                     continue
+                # 旧版本任务在磁盘上没有指纹：以首次升级读取到的内容作为
+                # 基线，之后任何执行内容变化都会被 _execute_job 拦下。
+                if not item.get("auth_fingerprint"):
+                    item["auth_fingerprint"] = _execution_fingerprint(item)
                 self._jobs[str(item["id"])] = item
 
     def _log(self, line: str) -> None:

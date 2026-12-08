@@ -1,6 +1,7 @@
 """The agent: reasoning loop, tool dispatch, streaming, confirmation, skills."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -14,12 +15,16 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 from .config import AgentConfig
 from .llm_client import LLMClient, StreamEvent
 from .skills import SkillManager
-from .tools import ToolRegistry, ToolResult, parse_args
+from .tools import (
+    ToolRegistry, ToolResult, parse_args,
+    reset_tool_execution_context, set_tool_execution_context,
+)
 from .tools import risk as _risk
 from .kernel import (
     ContextBudget, ExitReason, KernelHooks, KernelLoop, KernelResult, Session,
     l4_extract_json, l4_normalize,
 )
+from .kernel.budget import reset_calibration_key, set_calibration_key
 from .kernel.session import COMPLETED_PLAN_KEY, RUN_ID_KEY, USER_GUIDANCE_KEY
 from .skill_log import log_skill_event
 from .kernel.compressor import DISTILL_PROMPT, DISTILL_SYSTEM
@@ -163,6 +168,21 @@ _MAX_WM_CHARS = 2000            # 工作记忆段总字符上限（key + value�
 _MAX_SKILL_PROMPT_CHARS = 1500  # 命中技能 prompt 的字符上限
 _MAX_DAILY_FACTS = 200          # 当天事实桶的持久化条数上限
 
+# 常驻注入总闸：系统提示 + volatile_context 合计不得超过 budget 的 system 配额
+# （30k 下 5000 token）。volatile 各段各有字符上限，但没有**总和**约束——多段
+# 同时顶满（长技能 + 满额事实 + 满额工作记忆）会挤掉历史区，而五级压缩只作用于
+# Session 历史，对这些注入段无效。超限时按价值从低到高丢段（见
+# _cap_resident_injection）。
+_INJECTION_DROP_ORDER = (
+    "# L1 记忆索引更新",
+    "# Today's facts",
+    "# Relevant skill",
+    "# Work memory",
+    "# Knowledge base",
+    "# Active skill",
+    "# Current time",
+)
+
 # ---------------------------------------------------------------------------
 # Harness 调优参数
 # ---------------------------------------------------------------------------
@@ -228,6 +248,27 @@ def _is_parallel_safe_op(name: str, args: Dict[str, Any]) -> bool:
     return op in safe_ops
 
 
+def _brief_tool_args(args: Any) -> str:
+    """trace 用的参数摘要：只留前 3 个键、每值截断，避免把大段代码写进日志。"""
+    if not isinstance(args, dict):
+        return ""
+    return " ".join(f"{k}={str(v)[:60]}" for k, v in list(args.items())[:3])
+
+
+def _trace_config_snapshot(config: AgentConfig) -> str:
+    """每次 run 记录决定行为的关键配置，便于事后复现/A-B 对比。"""
+    snap = {
+        "model": str(getattr(config, "model", "") or ""),
+        "local_model": str(getattr(config, "local_llm_model", "") or ""),
+        "backend": str(getattr(config, "local_llm_backend", "") or ""),
+        "rag_mode": str(getattr(config, "rag_mode", "") or ""),
+        "context_tokens": int(getattr(config, "kernel_max_context_tokens", 0) or 0),
+        "memory": bool(getattr(config, "memory_system_enabled", False)),
+        "rsi": str(getattr(config, "rsi_mode", "off") or "off"),
+    }
+    return json.dumps(snap, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 
 # ---------------------------------------------------------------------------
 # 能力层：工具分发
@@ -257,6 +298,26 @@ class _ToolDispatcher:
                 return []
         return self._cache
 
+    # ------------------------------------------------------------------
+    def _trace_tool(self, name: str, args: Dict[str, Any], res: ToolResult,
+                    wall_s: float, **extra: Any) -> None:
+        """把一次工具执行写进结构化 trace（旁路，失败不影响主流程）。"""
+        try:
+            self.agent._trace.emit(
+                "tool", name=name, wall_s=round(wall_s, 3),
+                ok=bool(res.success), out_len=len(res.output or ""),
+                error=(res.error or "")[:200],
+                args=_brief_tool_args(args), **extra)
+        except Exception:
+            pass
+
+    def _exec(self, name: str, args: Dict[str, Any]) -> ToolResult:
+        """执行单个工具并记账耗时（供 trace 聚合「谁慢、谁总失败」）。"""
+        t0 = time.perf_counter()
+        res = self.agent._execute_tool(name, args)
+        self._trace_tool(name, args, res, time.perf_counter() - t0)
+        return res
+
     def dispatch(self, tool_calls: List["Any"]) -> List[ToolResult]:
         agent = self.agent
         results: Dict[int, ToolResult] = {}
@@ -271,6 +332,7 @@ class _ToolDispatcher:
                 agent.callbacks.on_tool_start(name, {"_raw_arguments": args.get("__raw__", "")})
                 res = ToolResult(False, error=str(args["__parse_error__"]))
                 agent.callbacks.on_tool_end(name, res)
+                self._trace_tool(name, args, res, 0.0, skipped="arg_parse_error")
                 results[idx] = res
                 continue
 
@@ -278,8 +340,10 @@ class _ToolDispatcher:
                 # 必须为每个 tool_call 补一条结果，否则下一轮因悬挂 tool_calls 被 API 400 拒绝。
                 agent._log(f"[tool] {name} 已因用户取消而跳过")
                 agent.callbacks.on_tool_start(name, args)
-                res = ToolResult(False, error="用户取消了对话，工具未执行")
+                res = ToolResult(False, error="用户取消了对话，工具未执行",
+                                 cancelled=True)
                 agent.callbacks.on_tool_end(name, res)
+                self._trace_tool(name, args, res, 0.0, skipped="cancelled")
                 results[idx] = res
                 continue
 
@@ -288,6 +352,7 @@ class _ToolDispatcher:
                 agent.callbacks.on_tool_start(name, args)
                 res = agent.tools.execute(name, args)   # 返回 unknown tool 错误
                 agent.callbacks.on_tool_end(name, res)
+                self._trace_tool(name, args, res, 0.0, skipped="unknown_tool")
                 results[idx] = res
                 continue
 
@@ -302,21 +367,31 @@ class _ToolDispatcher:
                     # 「执行失败」）。曾尝试补发 start 使 start/end 配对，
                     # 结果与该契约冲突，已撤回。
                     agent.callbacks.on_tool_end(name, res)
+                    self._trace_tool(name, args, res, 0.0, skipped="denied")
                     results[idx] = res
                     continue
                 agent.callbacks.on_tool_start(name, args)
-                res = agent._execute_tool(name, args)
+                res = self._exec(name, args)
                 agent._log_tool_result(name, res)
                 agent.callbacks.on_tool_end(name, res)
                 results[idx] = res
                 continue
 
-            if name in _PARALLEL_SAFE_TOOLS and _is_parallel_safe_op(name, args):
+            # 工具可显式声明 parallel_safe（True/False）覆盖兼容白名单；
+            # 未声明（仅继承 Tool 基类默认值）时沿用白名单。
+            tool_obj = agent.tools.get(name)
+            explicitly_declared = (
+                "parallel_safe" in vars(type(tool_obj))
+                or "parallel_safe" in getattr(tool_obj, "__dict__", {})
+            )
+            declared_safe = bool(getattr(tool_obj, "parallel_safe", False))
+            safe = declared_safe if explicitly_declared else name in _PARALLEL_SAFE_TOOLS
+            if safe and _is_parallel_safe_op(name, args):
                 parallel_jobs.append((idx, name, args))
                 continue
 
             agent.callbacks.on_tool_start(name, args)
-            res = agent._execute_tool(name, args)
+            res = self._exec(name, args)
             agent._log_tool_result(name, res)
             agent.callbacks.on_tool_end(name, res)
             results[idx] = res
@@ -372,6 +447,22 @@ class _AgentKernelHooks(KernelHooks):
 
     def failed(self, session: Session, err: str) -> None:
         self.agent.callbacks.on_error(err)
+        # RSI auto 触发（shadow 模式）：失败信号出现且 manager 判定应触发时，
+        # 后台线程跑改进，不阻塞主对话；结果以 diff 形式由 UI 日志呈现，
+        # 采纳写回 harness 目录（有 .bak + git 双重回退）。
+        agent = self.agent
+        mgr = getattr(agent, "rsi_manager", None)
+        try:
+            task = (getattr(agent, "_last_user_text", "") or "").strip()
+            if mgr is not None and task and mgr.should_trigger(
+                    failure_snapshot=err, task_text=task):
+                threading.Thread(
+                    target=agent._rsi_improve_background,
+                    args=(task, err), daemon=True,
+                    name="rsi-auto-improve",
+                ).start()
+        except Exception:  # pragma: no cover - RSI 触发失败绝不影响主流程
+            pass
 
     # 改进 5/6：内核只按标签插入提示/触发同步，路径分类留在这里（Agent 层）。
     def classify_tool_call(self, call: Any) -> str:
@@ -511,9 +602,14 @@ class Agent:
         self.context_shrink_ratio = float(getattr(config, "context_shrink_ratio", 0.9))
         self._history: List[Dict[str, Any]] = []  # 兼容字段：历史所有权已在 Session
         self._total_tokens = 0
-        self._cached_prompt_turn = -1
-        self._cached_prompt = ""
-        self._turn_idx = 0  # incremented each run() call; used for prompt cache
+        # 系统提示会话内 pin 快照（见 _system_prompt / _invalidate_prompt_cache）。
+        self._pinned_system_prompt: Optional[str] = None
+        # L1 索引等「原属系统提示」的变更增量，改经 volatile_context 注入。
+        self._memory_delta = ""
+        # RSI 采纳后的 harness 变更摘要：不重拼系统提示，借 volatile_context
+        # 注入当前会话，避免“已采纳但本轮仍按旧 harness 运行”。
+        self._harness_delta = ""
+        self._turn_idx = 0  # incremented each run() call
         self._tool_call_counter = 0  # stable id generator for missing tool_call ids
         # schema 列表缓存：工具集在 ToolRegistry 构造完成后就不再变化（MCP 工具
         # 也是在 __init__ 里注册的），没必要每轮、每次迭代都重建一遍 dict。
@@ -548,6 +644,11 @@ class Agent:
         # 自动续跑开关（MAX_TURNS 截断 / 提前收尾但计划未完成时自动续跑，
         # 替代「停车等用户手动输入继续」）。测试可置 False 关闭。
         self._auto_continue = True
+        # 结构化 trace（旁路，失败不影响主流程；见 src/agent/trace.py）
+        from . import trace as _trace_mod
+        self._trace = _trace_mod.get_tracer(
+            getattr(config, "workspace", "."),
+            bool(getattr(config, "trace_enabled", True)))
         self.dispatcher = _ToolDispatcher(self)
         self.kernel = KernelLoop(
             # 传 callable：UI「应用配置」会整体替换 agent.llm
@@ -560,8 +661,25 @@ class Agent:
             session=self.session,
             hooks=_AgentKernelHooks(self),
             log=self._log,
+            trace=self._trace.emit,
             max_turns=int(getattr(config, "max_iterations", 15) or 15),
         )
+
+        # ---- RSI（递归自我改进，参考 Harness2；默认 off 零开销）----
+        # 工厂注入 delegate_tool（C5 子代理）：与 RSI 开关无关，始终可用。
+        self.rsi_manager = None
+        self.rsi_config_mode = str(
+            getattr(config, "rsi_mode", "off") or "off").strip().lower()
+        try:
+            from .tools.delegate_tool import make_delegate_factory
+            self.tools.set_delegate_factory(make_delegate_factory(self))
+        except Exception as e:  # pragma: no cover - defensive
+            self._log(f"[delegate] factory injection failed: {e}")
+        if self.rsi_config_mode != "off":
+            try:
+                self._init_rsi()
+            except Exception as e:  # pragma: no cover - defensive
+                self._log(f"[rsi] init failed (disabled): {e}")
 
         # 事实抽取的防堆叠锁。必须用 RLock：_extract_facts_sync 持锁期间会调
         # _get_extract_llm()，后者也要 acquire 同一把锁（普通 Lock 会自锁死，
@@ -629,18 +747,16 @@ class Agent:
         for _sec in ("system", "earlier", "raw", "tools"):
             self._budget.set_used(_sec, 0)
         self.kernel._seed_failures = None
-        self.kernel._rag_search_calls = 0
-        self.kernel._repeat_streak = 0
-        self.kernel._last_call_sigs = []
-        self.kernel._step_fails = 0
-        self.kernel._shrink_guard = 0
+        # 护栏计数整体归零（字段清单见 kernel.GuardState，避免这里漏登记）。
+        self.kernel.reset_guards()
         # 会话已重置（current_turn 归零）→ 抽取基准同步归零。
         self._last_extract_turn = 0
         self._last_distill_lines = 0
         self._last_user_text = ""
-        # Invalidate cached prompt
-        self._cached_prompt_turn = -1
-        self._cached_prompt = ""
+        # 会话已重置 → 系统提示重新取快照（新会话才吸收 L1 / harness 的变更）。
+        self._pinned_system_prompt = None
+        self._memory_delta = ""
+        self._harness_delta = ""
         # 会话历史清空 → 本地后端的跨轮 KV 缓存对应的 token 序列彻底作废。
         self.invalidate_kv_cache()
 
@@ -956,14 +1072,13 @@ class Agent:
                 name = ent.get("name", "").strip()
                 if not name:
                     continue
-                etype = ent.get("type", "")
                 obs = [o.strip() for o in ent.get("observations", []) if o and o.strip()]
                 if obs:
                     g.add_observations(name, obs)
                     added += len(obs)
                     all_observations.extend(obs)
-                elif etype:
-                    g.create_entity(name, entity_type=etype)
+                # 无有效证据的 observation 已在 extract_facts_via_llm 过滤；
+                # 空实体同样是未证实事实，不再仅凭 type 落库。
             for rel in relations:
                 src = rel.get("source", "").strip()
                 tgt = rel.get("target", "").strip()
@@ -1311,10 +1426,19 @@ class Agent:
         这里只保留门面职责：记录请求、恢复工作记忆、同步上限、委托内核、回调 UI。
         """
         self._turn_idx += 1
-        # Invalidate per-turn cached prompt so it's rebuilt with current memory/skills.
-        self._cached_prompt_turn = -1
-        self._cached_prompt = ""
         self._last_user_text = user_input
+        _t_run0 = time.monotonic()
+        try:
+            self._trace.new_run()  # 串起本轮 tool / guard / exit 事件
+            self._trace.emit("run_start", turn_idx=self._turn_idx,
+                             input_len=len(user_input or ""),
+                             input_hash=hashlib.sha1(
+                                 (user_input or "").encode("utf-8")
+                             ).hexdigest()[:12],
+                             config=_trace_config_snapshot(self.config),
+                             simple=bool(KernelLoop._is_simple_input(user_input)))
+        except Exception:
+            pass
         # 新用户回合：清空上一回合的技能检索记录（技能加载前判定按用户回合
         # 生效；内核 turn_index 一次请求内会多次递增，不能用作回合键）。
         try:
@@ -1404,6 +1528,13 @@ class Agent:
         # 4×2 次冗余后台调用、并向知识图谱重复写入近似实体。统一挪到本方法末尾
         # 只触发一次（见下方 `self._fire_finished_hook`）。
         result: Optional[KernelResult] = None
+        # 工具横切上下文：取消检查/deadline 通过 ContextVar 传给所有工具，
+        # 不要求每个工具改签名（delegate 子 Agent 各自 set 自己的上下文）。
+        _tool_ctx_tokens = set_tool_execution_context(
+            getattr(self.callbacks, "is_cancelled", None), None)
+        _cal_key = ":".join(str(getattr(self.config, k, "") or "") for k in (
+            "llm_provider", "model", "local_llm_model", "local_llm_backend"))
+        _cal_key_token = set_calibration_key(_cal_key)
         try:
             result = self.kernel.run(user_input, emit_finished=False)
             # 首段的失败上下文：续跑段要靠它接着上一段的错误找方案。
@@ -1536,6 +1667,8 @@ class Agent:
                 pass
             result = None
         finally:
+            reset_tool_execution_context(_tool_ctx_tokens)
+            reset_calibration_key(_cal_key_token)
             # 无论正常结束 / 取消 / 异常，都必须触发 finished——UI 的 _busy
             # 复位全靠它（见 AgentWorker.run 与 _on_finished）。
             text = ""
@@ -1576,8 +1709,42 @@ class Agent:
                 self.callbacks.on_final_answer(text)
             except Exception as e:
                 self._log(f"[agent] on_final_answer 失败(忽略): {e}")
+            try:
+                self._trace.emit(
+                    "run_end",
+                    reason=str(getattr(result, "reason", "") or "exception"),
+                    turns=int(getattr(result, "turns", 0) or 0),
+                    wall_s=round(time.monotonic() - _t_run0, 2),
+                    text_len=len(text or ""),
+                    plan_open=len(self.session.plan_open_steps()),
+                )
+            except Exception:
+                pass
             self.callbacks.on_finished()
         return text
+
+    def save_session_snapshot(self) -> None:
+        """原子保存最小恢复单元（计划 + 工作记忆 + 最近 20 轮原文）。"""
+        path = os.path.join(self.config.workspace, ".agent", "session_snapshot.json")
+        try:
+            payload = json.dumps(self.session.snapshot(max_turns=20),
+                                 ensure_ascii=False)
+            atomic_write_text(path, payload)
+        except Exception as e:
+            self._log(f"[session] snapshot 保存失败: {e}")
+
+    def restore_session_snapshot(self) -> bool:
+        """从快照恢复会话；文件缺失/损坏时保持当前状态并返回 False。"""
+        path = os.path.join(self.config.workspace, ".agent", "session_snapshot.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return False
+        ok = self.session.restore(data)
+        if ok:
+            self._log("[session] 已从快照恢复计划/工作记忆/最近原文")
+        return ok
 
     def _fire_finished_hook(self, text: str, allow_memory: bool = True) -> None:
         """整个用户轮次（含全部自动续跑段）结束后，触发一次 finished 钩子。
@@ -1598,6 +1765,8 @@ class Agent:
             finished(self.session, text or "")
         except Exception as e:
             self._log(f"[kernel] finished hook error: {e}")
+        # 恢复点：每轮成功收尾后原子落盘，进程重启后可从最小快照继续。
+        self.save_session_snapshot()
 
     def _should_auto_continue(self, result: KernelResult) -> bool:
         """判断是否值得自动续跑。"""
@@ -1980,7 +2149,8 @@ class Agent:
                 break
             if self.callbacks.is_cancelled():
                 self._log(f"[tool] {name} 执行中被取消，立即返回（后台仍在运行）")
-                return ToolResult(False, error="用户取消了对话，工具未执行完")
+                return ToolResult(False, error="用户取消了对话，工具未执行完",
+                                  cancelled=True)
         return box.get("res") or ToolResult(False, error="工具无返回值")
 
     def _exec_tool_blocking(self, name: str, args: Dict[str, Any]):
@@ -2036,12 +2206,19 @@ class Agent:
         sem = threading.Semaphore(_MAX_PARALLEL_TOOLS)
 
         def _run(idx: int, name: str, args: Dict[str, Any]) -> None:
+            t0 = time.perf_counter()
             try:
                 res = self._exec_tool_blocking(name, args)
             finally:
                 sem.release()
             with lock:
                 out[idx] = res
+            try:
+                self.dispatcher._trace_tool(name, args, res,
+                                           time.perf_counter() - t0,
+                                           parallel=True)
+            except Exception:
+                pass
 
         def _acquire_until_deadline() -> bool:
             """带超时与取消的信号量排队：旧实现裸 acquire() 无限阻塞——前 8 个
@@ -2092,18 +2269,103 @@ class Agent:
             results[idx] = res
 
     # ------------------------------------------------------------------
-    def _system_prompt(self) -> str:
-        """Build the full system prompt: base + memory + matched skill.
+    # RSI（递归自我改进）：见 docs/rsi_design.md 与 src/agent/rsi/
+    # ------------------------------------------------------------------
+    def _init_rsi(self) -> None:
+        import copy
 
-        Caches the prompt within a single agent turn (self._turn_idx) so that
-        _estimate_history_tokens() and _build_messages() don't recompute it
-        twice for the same turn.  Memory and skill match results are stable
-        within one LLM call cycle.
+        from .rsi import agent_adapter
+        from .rsi.rsi_manager import RSIManager
+
+        def _cfg_copy():
+            return copy.copy(self.config)
+
+        self.rsi_manager = RSIManager(
+            self.config.workspace,
+            executor=agent_adapter.make_executor(lambda: self.llm, _cfg_copy),
+            editor=agent_adapter.make_editor(
+                lambda: self.llm, _cfg_copy,
+                max_iterations=int(getattr(self.config,
+                                           "rsi_editor_max_iterations", 30) or 30)),
+            selector=agent_adapter.make_selector(lambda: self.llm, _cfg_copy),
+            mode=self.rsi_config_mode,
+            k=int(getattr(self.config, "rsi_k", 1) or 1),
+            auto_max_per_day=int(getattr(
+                self.config, "rsi_auto_max_per_day", 3) or 3),
+            trace_enabled=bool(getattr(self.config, "trace_enabled", True)))
+        self._log(f"[rsi] manager ready (mode={self.rsi_config_mode}, "
+                  f"k={getattr(self.config, 'rsi_k', 1)})")
+
+    def rsi_improve(self, task_text: str = "", mode: str = "") -> str:
+        """用户显式指令触发的改进：对当前/给定任务跑一次完整双层递归。
+
+        同步执行（可能耗时数分钟）；返回人类可读的结果摘要。
         """
-        if (hasattr(self, "_cached_prompt_turn")
-                and self._cached_prompt_turn == self._turn_idx
-                and hasattr(self, "_cached_prompt")):
-            return self._cached_prompt
+        if self.rsi_manager is None:
+            return "RSI 未启用：config.rsi_mode=off（或初始化失败）"
+        task = (task_text or "").strip() or getattr(self, "_last_user_text", "")
+        if not task:
+            return "没有可改进的任务：请提供任务描述"
+        outcome = self.rsi_manager.improve(
+            task, mode=(mode or None), adopt=True)
+        self._note_rsi_adoption(outcome)
+        self._log(f"[rsi] {outcome.summary()}")
+        try:
+            self._trace.emit("rsi", trigger="explicit", ok=bool(outcome.ok),
+                             mode=outcome.mode, k=int(outcome.k),
+                             adopted=bool(outcome.adopted),
+                             kept_base=bool(outcome.kept_base),
+                             tokens=int(getattr(outcome.ledger, "total_tokens", 0)
+                                        if outcome.ledger else 0),
+                             summary=outcome.summary()[:200])
+        except Exception:
+            pass
+        return outcome.summary()
+
+    def _note_rsi_adoption(self, outcome) -> None:
+        """把本轮采纳写入增量上下文；系统提示保持 pin，KV 前缀不被破坏。"""
+        if outcome is None or not getattr(outcome, "adopted", False) \
+                or getattr(outcome, "kept_base", False):
+            return
+        diff = getattr(outcome, "diff", {}) or {}
+        self._harness_delta = (
+            f"本会话已采纳 harness：+{len(diff.get('added', []))} / "
+            f"~{len(diff.get('modified', []))} / -{len(diff.get('removed', []))}。"
+            "后续决策请按新 harness 执行。")
+
+    def _rsi_improve_background(self, task: str, failure: str) -> None:
+        """shadow 模式后台改进（auto 触发）：不阻塞主对话，结果写日志。"""
+        try:
+            self._log(f"[rsi] auto improve triggered by failure: {failure[:120]}")
+            outcome = self.rsi_manager.improve(task, adopt=True)
+            self._note_rsi_adoption(outcome)
+            self._log(f"[rsi] {outcome.summary()}")
+            try:
+                self._trace.emit("rsi", trigger="auto", ok=bool(outcome.ok),
+                                 mode=outcome.mode, k=int(outcome.k),
+                                 adopted=bool(outcome.adopted),
+                                 kept_base=bool(outcome.kept_base),
+                                 summary=outcome.summary()[:200])
+            except Exception:
+                pass
+        except Exception as e:  # pragma: no cover - defensive
+            self._log(f"[rsi] background improve failed: {e}")
+
+    # ------------------------------------------------------------------
+    def _system_prompt(self) -> str:
+        """Build the full system prompt: base + memory + harness，**会话内 pin**。
+
+        本地后端的 KV 缓存只认完整前缀匹配：系统提示里任何一个 token 变了，
+        后续每轮都要退回全量预填充（十几秒）。而 L1 索引在每次写 L2/L3 后都会
+        变、RSI 采纳会改 harness 追加段——旧实现因此在会话中途重拼系统提示，
+        恰好破坏了它自己立下的「系统提示必须恒定」原则。
+
+        现在整个会话只取一次快照；L1 变更改走 ``_invalidate_prompt_cache`` 记录的
+        增量，由 ``volatile_context()`` 注入用户消息（模型照样看得到，前缀不变）。
+        新会话（``reset()`` / 重建 Agent）才重新取快照。
+        """
+        if self._pinned_system_prompt is not None:
+            return self._pinned_system_prompt
 
         # 改进 3/4：L0 META-SOP 恒定 + L1 全局索引实时加载，紧跟基础系统提示。
         # 仅当 config.memory_system_enabled=True 时注入；默认关闭，避免 L0/L1
@@ -2115,6 +2377,15 @@ class Agent:
         else:
             base = SYSTEM_PROMPT_BASE
 
+        # RSI 可编辑面（P0 基础改造）：harness 目录常驻文件
+        # （systemprompt/guardrails/tool_guidance）追加进系统提示。
+        # 目录缺失/为空时原样返回——行为与未启用 RSI 时完全一致。
+        try:
+            from .harness_loader import merge_system_prompt
+            base = merge_system_prompt(base, self.config.workspace)
+        except Exception:  # pragma: no cover - harness 加载失败不影响主流程
+            pass
+
         # 注意：工作记忆 / 当天事实 / 匹配技能 / 知识库状态等「每轮易变」内容一律
         # 不进系统提示，改由 volatile_context() 注入用户消息（见 kernel/loop.py）。
         # 原因：本模型 KV 缓存是 ArraysCache（不可裁剪），多轮复用只认「完整前缀
@@ -2122,14 +2393,23 @@ class Agent:
         # 每轮退回全量预填充（十几秒）。系统提示恒定后，多轮可稳定命中缓存，而
         # 模型每轮仍能在用户消息里看到这些即时上下文。
 
-        self._cached_prompt_turn = self._turn_idx
-        self._cached_prompt = base
+        self._pinned_system_prompt = base
         return base
 
     def _invalidate_prompt_cache(self) -> None:
-        """L1 索引被同步更新后，下一轮必须重新拼 system prompt。"""
-        self._cached_prompt_turn = -1
-        self._cached_prompt = ""
+        """L1 索引被同步更新后：**不重拼系统提示**，只记录增量。
+
+        重拼会让整个会话的 KV 前缀失效（见 ``_system_prompt``）。这里把最新的
+        L1 索引存进 ``self._memory_delta``，由 ``volatile_context()`` 注入用户
+        消息——变更照常可见，系统提示保持恒定。
+        """
+        try:
+            block = memory_system_block(self._memory_layout)
+            l1 = block.split("\n\n---\n", 1)[-1].strip()
+        except Exception:  # pragma: no cover - 读 L1 失败不影响主流程
+            return
+        if l1:
+            self._memory_delta = l1[:_MAX_FACTS_CHARS]
 
     # ------------------------------------------------------------------
     def volatile_context(self) -> str:
@@ -2228,6 +2508,11 @@ class Agent:
                 parts.append("\n\n".join(sub))
         except Exception:  # pragma: no cover
             pass
+        # L1 索引增量：系统提示会话内 pin（保 KV 前缀），变更只在这里注入。
+        if self._memory_delta:
+            parts.append("# L1 记忆索引更新（增量）\n" + self._memory_delta)
+        if self._harness_delta:
+            parts.append("# Harness 采纳更新（增量）\n" + self._harness_delta)
         # 匹配到的技能（按当前用户输入）
         try:
             user_text = self._last_user_text
@@ -2314,7 +2599,38 @@ class Agent:
                         )
         except Exception:  # pragma: no cover
             pass
-        return "\n\n".join(parts)
+        return self._cap_resident_injection("\n\n".join(parts))
+
+    def _cap_resident_injection(self, text: str) -> str:
+        """常驻注入总闸：系统提示 + 本段注入 ≤ budget 的 system 配额。
+
+        五级压缩只作用于 Session 历史区，管不到这里注入的段；不加总闸时它们会
+        随会话单调膨胀并静默吃掉历史预算。超限时按 ``_INJECTION_DROP_ORDER``
+        （价值从低到高）整段丢弃；只剩必须保留的段仍超限才按字符硬裁。
+        """
+        if not text:
+            return text
+        try:
+            room = int(self._budget.quota.system) - _estimate_tokens(
+                self._system_prompt())
+        except Exception:  # pragma: no cover - 预算异常不阻塞主流程
+            return text
+        if room <= 0:
+            return ""
+        sections = re.split(r"\n\n(?=# )", text)
+        if sum(_estimate_tokens(s) for s in sections) <= room:
+            return text
+        for prefix in _INJECTION_DROP_ORDER:
+            kept = [s for s in sections if not s.startswith(prefix)]
+            if len(kept) == len(sections):
+                continue
+            sections = kept
+            if sum(_estimate_tokens(s) for s in sections) <= room:
+                break
+        out = "\n\n".join(sections)
+        if _estimate_tokens(out) > room:
+            out = out[: max(0, self._budget.chars_for(room))]
+        return out
 
     # ------------------------------------------------------------------
     def invalidate_rag_status(self) -> None:
@@ -2496,7 +2812,9 @@ class Agent:
             timeout = args.get("timeout")
             purpose = self._describe_code_purpose(code)
             reason = _risk.risky_reason_code(code, self.config.workspace)
-            preview = self._code_preview(code)
+            risk_lines = (_risk.risky_line_numbers(code, self.config.workspace)
+                          if reason else None)
+            preview = self._code_preview(code, risk_lines)
             msg = f"【用途】{purpose}\n\n【实际代码】\n{preview}"
             if reason:
                 msg += f"\n\n【风险提示】{reason}"
@@ -2508,13 +2826,56 @@ class Agent:
             timeout = args.get("timeout")
             purpose = self._describe_code_purpose(cmd)
             reason = _risk.risky_reason_command(cmd, self.config.workspace)
-            preview = self._code_preview(cmd)
+            risk_lines = (_risk.risky_line_numbers(cmd, self.config.workspace, shell=True)
+                          if reason else None)
+            preview = self._code_preview(cmd, risk_lines)
             msg = f"【用途】{purpose}\n\n【实际命令】\n{preview}"
             if reason:
                 msg += f"\n\n【风险提示】{reason}"
             if timeout is not None:
                 msg += f"\n超时：{timeout}s"
             return msg + "\n\n是否继续？"
+
+        if name == "schedule_tools":
+            # 排程是无人值守授权：agent 任务的 prompt 与 code/shell 的
+            # tool_args 必须走与直接调用相同的真实内容预览通道。
+            op = str(args.get("op") or "").strip().lower()
+            kind = str(args.get("kind") or "").strip().lower()
+            prompt = str(args.get("prompt") or "")
+            tool_name = str(args.get("tool_name") or "")
+            tool_args = args.get("tool_args") or {}
+            if op == "run_now":
+                from .scheduler import get_scheduler
+                svc = get_scheduler()
+                try:
+                    spec = svc.describe(str(args.get("task_id") or "")) if svc else None
+                except Exception:
+                    spec = None
+                if spec:
+                    kind = str(spec.get("kind") or kind).strip().lower()
+                    prompt = str(spec.get("prompt") or prompt)
+                    tool_name = str(spec.get("tool_name") or tool_name)
+                    tool_args = spec.get("tool_args") or tool_args
+            if kind == "agent" and prompt:
+                return (f"即将创建/执行定时任务，任务内容如下：\n{prompt}\n\n"
+                        "该任务到点后无人确认自动执行，是否继续？")
+            if kind == "tool" and tool_name in ("code_run", "shell_run") \
+                    and isinstance(tool_args, dict):
+                shell = tool_name == "shell_run"
+                src = str((tool_args.get("command") if shell
+                           else tool_args.get("code")) or "").strip()
+                reason = (_risk.risky_reason_command(src, self.config.workspace)
+                          if shell else
+                          _risk.risky_reason_code(src, self.config.workspace))
+                risk_lines = (
+                    _risk.risky_line_numbers(src, self.config.workspace, shell=shell)
+                    if reason else None)
+                preview = self._code_preview(src, risk_lines)
+                msg = ("即将创建/执行定时任务，实际"
+                       + ("命令" if shell else "代码") + f"：\n{preview}")
+                if reason:
+                    msg += f"\n\n【风险提示】{reason}"
+                return msg + "\n\n任务到点后无人确认自动执行，是否继续？"
 
         # 其他工具：展示脱敏后的参数摘要（密钥/环境变量不进弹窗）。
         try:
@@ -2532,9 +2893,29 @@ class Agent:
         return f"即将调用工具 `{name}`：\n{pretty}\n\n是否继续？"
 
     @staticmethod
-    def _code_preview(src: str) -> str:
-        """真实代码/命令的前若干行预览，避免弹窗无限拉长。"""
+    def _code_preview(src: str, risk_lines=None) -> str:
+        """真实代码/命令预览；有风险时必须把命中行显示出来。
+
+        风险判定基于全文，固定 head 预览会让第 13 行之后的危险语句“判了
+        风险却看不见”。有命中行时改为带行号的稀疏预览：前 12 行 + 所有
+        命中行，中间用省略标记明确告知。
+        """
         lines = src.splitlines()
+        if not lines:
+            return "（空）"
+        if risk_lines:
+            selected = set(range(1, min(12, len(lines)) + 1))
+            selected.update(n for n in risk_lines if 1 <= n <= len(lines))
+            out: List[str] = []
+            prev = 0
+            for n in sorted(selected):
+                if n > prev + 1:
+                    out.append(f"…（省略 {n - prev - 1} 行）")
+                out.append(f"{n:>4}: {lines[n - 1]}")
+                prev = n
+            if prev < len(lines):
+                out.append(f"…（省略 {len(lines) - prev} 行）")
+            return "\n".join(out)
         head = lines[:12]
         preview = "\n".join(head)
         if len(lines) > 12:

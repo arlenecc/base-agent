@@ -392,6 +392,9 @@ def test_agent_creates_job_through_schedule_tool(config, recording_callbacks, tm
         def names(self):
             return ["schedule_tools"]
 
+        def set_constrained_retry(self, fn):
+            return None
+
     class _LLM:
         def __init__(self):
             self.n = 0
@@ -454,6 +457,76 @@ def test_missed_once_job_is_cleaned(tmp_path):
 
         service._on_job_missed(_Evt2())
         assert [j["name"] for j in service.list_jobs()] == ["周期任务"]
+    finally:
+        service.shutdown(wait=False)
+
+
+def test_schedule_tools_dangerous_target_requires_confirm(config):
+    """排程 shell_run/code_run 必须触发确认，不能绕过确认门。"""
+    from agent.agent import AgentCallbacks
+    from agent.tools import ToolRegistry
+
+    reg = ToolRegistry(config=config, callbacks=AgentCallbacks())
+    try:
+        tool = reg.get("schedule_tools")
+        base = dict(op="create", name="t", kind="tool", delay_minutes=5)
+        # 危险目标：shell_run 的 should_confirm(带危险命令) 应为 True
+        assert tool.should_confirm({**base, "tool_name": "shell_run",
+                                    "tool_args": {"command": "sudo rm -rf /"}})
+        # 未知工具保守确认
+        assert tool.should_confirm({**base, "tool_name": "mystery_tool",
+                                    "tool_args": {}})
+        # 只读 op 不受影响
+        assert not tool.should_confirm(dict(op="list"))
+        assert not tool.should_confirm(dict(op="delete", task_id="x"))
+    finally:
+        reg.shutdown()
+
+
+def test_schedule_agent_and_tool_writes_require_confirm(config):
+    """agent 任务与工作区写/删 op 都是无人值守执行的授权提升。"""
+    from agent.agent import AgentCallbacks
+    from agent.tools import ToolRegistry
+
+    reg = ToolRegistry(config=config, callbacks=AgentCallbacks())
+    try:
+        tool = reg.get("schedule_tools")
+        base = dict(op="create", name="t", delay_minutes=5)
+        assert tool.should_confirm({**base, "kind": "agent",
+                                    "prompt": "总结知识库"})
+        assert tool.should_confirm({**base, "kind": "tool",
+                                    "tool_name": "file_tools",
+                                    "tool_args": {"op": "delete", "path": "x"}})
+        assert tool.should_confirm({**base, "kind": "tool",
+                                    "tool_name": "long_memory",
+                                    "tool_args": {"op": "graph", "action": "clear"}})
+        assert tool.should_confirm(dict(op="run_now", task_id="sched_1"))
+        # 只读目标仍免确认
+        assert not tool.should_confirm({**base, "kind": "tool",
+                                        "tool_name": "file_tools",
+                                        "tool_args": {"op": "read", "path": "x"}})
+    finally:
+        reg.shutdown()
+
+
+def test_scheduler_refuses_tampered_job_payload(tmp_path):
+    """任务创建后执行内容被改写 → 执行前指纹复核必须拒绝。"""
+    calls = []
+    notices = []
+    service = SchedulerService(
+        str(tmp_path), auto_start=True,
+        tool_executor=lambda name, args: calls.append((name, args)) or ToolResult(True, output="ok"),
+        notify=lambda name, text: notices.append(text))
+    try:
+        spec = service.create_job(
+            name="巡检", kind="tool", delay_minutes=5,
+            tool_name="file_tools", tool_args={"op": "read", "path": "a.txt"})
+        # 模拟持久化文件/其它工具被改写：执行内容与创建时授权不一致。
+        service._jobs[spec["id"]]["tool_args"] = {"op": "delete", "path": "a.txt"}
+        service._execute_job(spec["id"])
+        assert calls == []
+        assert service.describe(spec["id"])["last_status"] == "error"
+        assert any("校验失败" in t for t in notices)
     finally:
         service.shutdown(wait=False)
 

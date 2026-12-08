@@ -473,16 +473,20 @@ def _same_origin(a: str, b: str) -> bool:
 def _sub_fetch_allowed(page_url: str, target: str) -> bool:
     """子请求（iframe / 候选端点）目标是否放行。
 
-    同源直接放行——用户已经选择访问该站，抓它自己的子框架/接口不扩大攻击面；
-    跨源才做私网/回环/链路本地判定（防公网页把请求引向内网）。
+    同源仍做**字面量主机**判定：用户选择访问公网站点不代表授权访问
+    ``http://localhost/...`` 这类同源假象（DNS rebinding / hosts 劫持场景）；
+    只对无法解析的域名放宽，避免透明代理的 fake-ip 段误杀。
 
     透明代理/VPN 环境下所有域名都解析到 fake-ip 段（198.18.x.x），严格判定
     会把一切误判成内网（实测本机就是这样，导致所有候选端点被跳过）——同源
     豁免让这类环境可用，同时不放松对真正跨网目标的防护。
     """
+    host = urlparse(target).hostname or ""
     if _same_origin(target, page_url):
-        return True
-    return not _is_blocked_host(urlparse(target).hostname or "")
+        # 同源不等于安全：字面量 localhost/127.0.0.1/私网 IP 一律拒绝；
+        # 域名解析失败时放行给网络层（fake-ip/离线环境兼容）。
+        return not _is_blocked_host(host, unresolvable_is_blocked=False)
+    return not _is_blocked_host(host)
 
 
 def _scan_endpoints(blob: str, page_url: str) -> List[str]:
@@ -541,6 +545,8 @@ def _mining_literals(blob: str, limit: int = 4) -> List[str]:
 
 
 class WebScanTool(Tool):
+    # 纯只读网络 I/O：可与其它只读工具并发（op 级门面规则不适用）。
+    parallel_safe = True
     name = "web_scan"
     description = (
         "Fetch a URL and return its usable content. Handles three shapes: "
@@ -550,12 +556,14 @@ class WebScanTool(Tool):
         "inline and same-origin scripts) and returns their data when found. "
         "Use raw=true to get the original HTML; render=true to first render "
         "with an attached browser bridge (needs browser_endpoint) for "
-        "JS-heavy pages."
+        "JS-heavy pages. Extracted text is capped at 8000 chars (raw HTML at "
+        "20000) -- use a more specific URL if you need the omitted part. "
+        "Private/loopback hosts are blocked unless web_allow_private_hosts is on."
     )
     parameters = {
         "type": "object",
         "properties": {
-            "url": {"type": "string"},
+            "url": {"type": "string", "description": "Absolute http(s) URL to fetch (private hosts blocked by default)."},
             "raw": {"type": "boolean", "description": "Return raw HTML instead of extracted text (default false)."},
             "render": {"type": "boolean", "description": "Render the page in an attached browser first (requires browser_endpoint) and return the rendered text. For JS-heavy/SPA pages."},
         },

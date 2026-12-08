@@ -14,9 +14,11 @@ servers reject the request with HTTP 400).
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import time
+from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional
 
 from .budget import ContextBudget, estimate_tokens
@@ -500,6 +502,63 @@ class Session:
             "budget": self.budget.snapshot(),
             "key_info_chars": len(self.get_key_info()),
         }
+
+    def snapshot(self, max_turns: Optional[int] = None) -> Dict[str, Any]:
+        """导出最小恢复单元：计划/工作记忆 + 折叠摘要 + 最近原始轮。
+
+        不含 on_turn_finished 回调、budget 对象与 system prompt；恢复方按需
+        重新注入。turns 默认全量，调用方可只保留最近 N 轮控制体积。
+        """
+        turns = self.turns
+        if max_turns is not None and max_turns >= 0:
+            turns = turns[-max_turns:]
+        return {
+            "version": 1,
+            "turn_index": self.turn_index,
+            "folded_count": self.folded_count,
+            "working": copy.deepcopy(self.working),
+            "extra_digest": list(self.extra_digest),
+            "turns": [asdict(t) for t in turns],
+        }
+
+    def restore(self, snapshot: Optional[Dict[str, Any]]) -> bool:
+        """从 snapshot 恢复；格式不对时保持原状态并返回 False。"""
+        if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
+            return False
+        raw_turns = snapshot.get("turns")
+        if not isinstance(raw_turns, list):
+            return False
+        restored: List[TurnRecord] = []
+        for item in raw_turns:
+            if not isinstance(item, dict):
+                continue
+            calls = []
+            for c in item.get("tool_calls") or []:
+                if not isinstance(c, dict):
+                    continue
+                calls.append(ToolCall(
+                    id=str(c.get("id", "") or ""),
+                    name=str(c.get("name", "") or ""),
+                    args=dict(c.get("args") or {}),
+                    raw_arguments=str(c.get("raw_arguments") or ""),
+                ))
+            restored.append(TurnRecord(
+                index=int(item.get("index", 0) or 0),
+                prompt=str(item.get("prompt", "") or ""),
+                assistant_text=str(item.get("assistant_text", "") or ""),
+                raw_content=str(item.get("raw_content", "") or ""),
+                tool_calls=calls,
+                tool_results=[dict(r) for r in (item.get("tool_results") or [])
+                              if isinstance(r, dict)],
+                summary=str(item.get("summary", "") or ""),
+                tokens=int(item.get("tokens", 0) or 0),
+            ))
+        self.turns = restored
+        self.working = copy.deepcopy(snapshot.get("working") or {})
+        self.extra_digest = [str(x) for x in (snapshot.get("extra_digest") or [])]
+        self.turn_index = int(snapshot.get("turn_index", 0) or 0)
+        self.folded_count = int(snapshot.get("folded_count", 0) or 0)
+        return True
 
     def reset(self) -> None:
         self.turns.clear()

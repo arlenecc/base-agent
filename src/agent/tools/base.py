@@ -1,11 +1,13 @@
 """Tool base class, registry, and exports."""
 from __future__ import annotations
 
+import contextvars
 import inspect
 import json
 import logging
 import os
 import threading
+import time
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -13,6 +15,51 @@ from typing import Any, Callable, Dict, List, Optional
 from ..config import AgentConfig
 
 logger = logging.getLogger(__name__)
+
+# 工具执行的横切上下文。用 ContextVar 而不是给 Tool.run 加参数：保持所有
+# 现有工具签名不变，同时让工具在写入前能查询用户取消/父 deadline。
+_cancel_check_var: contextvars.ContextVar = contextvars.ContextVar(
+    "agent_tool_cancel_check", default=None)
+_deadline_var: contextvars.ContextVar = contextvars.ContextVar(
+    "agent_tool_deadline", default=None)
+
+
+def current_cancel_check():
+    return _cancel_check_var.get()
+
+
+def current_deadline():
+    return _deadline_var.get()
+
+
+class ToolCancelled(RuntimeError):
+    """工具在执行中观察到用户取消。"""
+
+
+def raise_if_cancelled() -> None:
+    """工具在关键副作用前调用：命中取消立即中断，不再落盘。"""
+    check = current_cancel_check()
+    if callable(check):
+        try:
+            if check():
+                raise ToolCancelled("用户取消了工具执行")
+        except ToolCancelled:
+            raise
+        except Exception:
+            pass
+
+
+def set_tool_execution_context(cancel_check=None, deadline=None):
+    return (_cancel_check_var.set(cancel_check),
+            _deadline_var.set(deadline))
+
+
+def reset_tool_execution_context(tokens) -> None:
+    for var, token in zip((_cancel_check_var, _deadline_var), tokens or ()):
+        try:
+            var.reset(token)
+        except ValueError:
+            pass
 
 # 工具参数由模型提供，可能携带密钥/token/MCP env；日志与异常回执里不能
 # 原样落盘（UI 的 kernel debug log 也走同一条 logger）。
@@ -43,6 +90,9 @@ class ToolResult:
     # 仅 UI 使用的旁路数据（如检索命中的文档切片），**绝不进模型上下文**：
     # to_message() 只返回 output/error，内核回灌与历史落盘都走它。
     attachments: List[Dict[str, Any]] = field(default_factory=list)
+    # 控制流信号而非任务失败：内核据此跳过失败记账/换方案提示。
+    cancelled: bool = False
+    deadline_exceeded: bool = False
 
     def to_message(self) -> str:
         if self.success:
@@ -57,6 +107,13 @@ class Tool:
     # destructive marks tools that *can* affect the system or files outside the
     # workspace. Workspace-locked file ops set this False (they cannot escape).
     destructive: bool = False
+    # 编排声明：True = 可与其他工具并行（只读工具）；默认 False 保守。
+    # dispatcher 的硬编码名单仍作兼容默认，工具显式声明后优先。
+    parallel_safe: bool = False
+    # 通用重试：仅对声明的工具生效，错误文本命中 retry_on 正则时最多重试
+    # max_retries 次（指数退避 0.5/1/2s）。工具内部已有重试的不声明。
+    retry_on: str = ""
+    max_retries: int = 0
 
     def run(self, **kwargs) -> ToolResult:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -333,12 +390,20 @@ class ToolRegistry:
         weakref.WeakKeyDictionary()
     )
 
-    def __init__(self, config: AgentConfig, callbacks: "Any", aux_llm_getter: "Any" = None):
+    def __init__(self, config: AgentConfig, callbacks: "Any",
+                 aux_llm_getter: "Any" = None, *, only: Optional[Sequence[str]] = None,
+                 connect_mcp: bool = True):
         self.config = config
         self.callbacks = callbacks
         # 辅助模型客户端惰性获取器：由 Agent 注入（aux 在运行时才加载/可卸载），
         # RAG 工具用它把检索分片交给辅助模型先归纳精简。为 None 时跳过精简。
         self._aux_llm_getter = aux_llm_getter
+        # ``only``：只注册这些工具（RSI 编辑器/选择器会话用——它们只需要
+        # file_tools，不该拿到 shell/code/RAG，也不必为每次会话新建 RAG 引擎）。
+        # None = 全量注册。``connect_mcp``：后台会话（回放/编辑）不连 MCP——
+        # 否则每次回放都会拉起一套 MCP 子进程且无人回收。
+        self._only = set(only) if only is not None else None
+        self._connect_mcp_enabled = bool(connect_mcp)
         self.config.ensure_workspace()
         self._tools: Dict[str, Tool] = {}
         self._mcp_clients: list = []  # MCPClient instances, for cleanup
@@ -363,6 +428,7 @@ class ToolRegistry:
         from .checkpoint import UpdateWorkingCheckpointTool, StartLongTermUpdateTool
         from .plan import UpdatePlanTool
         from .schedule_tool import ScheduleTool
+        from .delegate_tool import DelegateTool
 
         tools_to_register = [
             # 合并后的门面工具（op 参数分发）
@@ -384,8 +450,13 @@ class ToolRegistry:
             StartLongTermUpdateTool(),
             # 规划态原子工具：目标 + 路径的一等公民表示
             UpdatePlanTool(),
+            # C5 子代理：有界子任务委托（独立上下文，只回答案；见 rsi 设计）
+            DelegateTool(),
         ]
 
+        # 精简注册：只保留调用方点名的工具（None = 全量）。
+        if self._only is not None:
+            tools_to_register = [t for t in tools_to_register if t.name in self._only]
         for t in tools_to_register:
             t.bind(self.config, self)
             self._tools[t.name] = t
@@ -407,7 +478,10 @@ class ToolRegistry:
             self._tools["doc_search"] = doc_search
 
         # Register RAG tools（rag_tools 在这里注册，别名要等它就绪）
-        self._register_rag_tools()
+        # 精简注册且未点名 rag_tools 时跳过：RAGEngine 在这里同步构造，
+        # 编辑器/选择器会话不需要它。
+        if self._only is None or "rag_tools" in self._only:
+            self._register_rag_tools()
 
         # 向后兼容别名：注册进 _tools（get/execute 能命中），但带 _legacy
         # 标记，不进 schemas()/names()——模型只看到合并后的工具集。
@@ -418,7 +492,8 @@ class ToolRegistry:
                 self._tools[old] = a
 
         # Register MCP tools from configured servers
-        self._register_mcp_tools()
+        if self._connect_mcp_enabled:
+            self._register_mcp_tools()
 
     def _register_mcp_tools(self) -> None:
         """Connect to configured MCP servers and register their tools.
@@ -482,19 +557,24 @@ class ToolRegistry:
                 registered = 0
                 for tool_def in client.list_tools():
                     t = MCPTool(client, tool_def)
-                    if t.name and t.name not in self._tools and t.name not in staged:
-                        t.bind(self.config, self)
-                        staged[t.name] = t
-                        registered += 1
-                        logger.info("MCP tool registered: %s (server: %s)", t.name, name)
-                    elif t.name:
-                        # 重名工具静默吞掉第二个：用户以为两个 server 的工具
-                        # 都挂了，实际只注册了先连上的那个，且无任何线索。
+                    if not t.name:
+                        continue
+                    candidate = t.name
+                    if candidate in self._tools or candidate in staged:
+                        # 重名不再静默吞掉：加 server 前缀保留第二个工具。
+                        candidate = f"{name}_{candidate}"
+                        suffix = 2
+                        while candidate in self._tools or candidate in staged:
+                            candidate = f"{name}_{t.name}_{suffix}"
+                            suffix += 1
                         logger.warning(
-                            "MCP tool %s from server '%s' skipped: name already "
-                            "registered (another server or builtin tool wins)",
-                            t.name, name,
-                        )
+                            "MCP tool %s from server '%s' renamed to %s "
+                            "(name collision)", t.name, name, candidate)
+                        t.name = candidate
+                    t.bind(self.config, self)
+                    staged[candidate] = t
+                    registered += 1
+                    logger.info("MCP tool registered: %s (server: %s)", candidate, name)
                 if registered == 0:
                     # 一个工具都没注册上（全重名 / server 暴露空列表）→ 这条
                     # 连接（stdio 子进程 / HTTP 会话 + 后台 event loop 线程）
@@ -825,7 +905,12 @@ class ToolRegistry:
                 logger.warning("ToolRegistry.reload_rag error: %s", e)
 
     def shutdown(self) -> None:
-        """Stop all MCP server subprocesses and release RAG engine resources."""
+        """Stop all MCP server subprocesses and release RAG engine resources.
+
+        进程级操作：会 ``kill_all_running_procs()``——回收**本进程内所有**正在
+        运行的 shell_run 子进程，包括别的 Agent 会话的。只应在整个应用退出 /
+        重建主 Agent 时调用；后台会话（RSI 回放）回收自己的资源请用 ``release()``。
+        """
         # 先回收在跑的 shell_run 子进程：start_new_session=True 让它们脱离
         # 主进程组，终端信号与 atexit 之外的路径都感知不到。旧实现只靠
         # atexit——「应用配置」重建 agent 时旧 registry 被 shutdown 丢弃，
@@ -838,6 +923,16 @@ class ToolRegistry:
                 logger.info("ToolRegistry.shutdown: 回收 %d 个在跑的 shell_run 子进程", killed)
         except Exception as e:
             logger.warning("ToolRegistry.shutdown: 回收 shell_run 子进程失败: %s", e)
+        self.release()
+
+    def release(self) -> None:
+        """只释放**本注册表自己**的资源（RAG 引擎、长期记忆、技能索引、MCP
+        连接、http 连接池），不碰进程内其它会话。
+
+        RSI 的回放/编辑会话各自构造独立注册表，结束时必须调用本方法——
+        否则每次回放都会留下一份 RAG 引擎与 LanceDB 连接无人回收。不能调用
+        ``shutdown()``：那会连带杀掉用户主对话正在运行的 shell 命令。
+        """
         for client in self._mcp_clients:
             try:
                 client.stop()
@@ -942,7 +1037,46 @@ class ToolRegistry:
         """
         self._constrained_retry = callback
 
+    def set_delegate_factory(self, factory) -> None:
+        """注入 delegate_tool（C5 子代理）的 agent 工厂。
+
+        ``factory(task, subdir) -> ToolResult``：由 Agent.__init__ 调用，
+        复用父 agent 的 llm/config 派生独立会话的子 agent。未注入时
+        delegate_tool 返回明确错误（不静默失败）。
+        """
+        self._delegate_factory = factory
+
     # ------------------------------------------------------------------
+    @staticmethod
+    def _preflight_result():
+        """统一取消/截止时间检查；返回 ToolResult 表示不应启动工具。"""
+        check = current_cancel_check()
+        if callable(check):
+            try:
+                if check():
+                    return ToolResult(success=False, error="用户取消了工具执行",
+                                      cancelled=True)
+            except Exception:
+                pass
+        deadline = current_deadline()
+        if deadline is not None and time.monotonic() >= float(deadline):
+            return ToolResult(success=False, error="工具执行超过本轮截止时间",
+                              deadline_exceeded=True)
+        return None
+
+    @staticmethod
+    def _wait_before_retry(delay: float):
+        """可中断退避：取消或 deadline 到期立即返回控制流结果。"""
+        end = time.monotonic() + max(0.0, delay)
+        while True:
+            abort = ToolRegistry._preflight_result()
+            if abort is not None:
+                return abort
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return None
+            time.sleep(min(0.05, remaining))
+
     def execute(self, name: str, args: Dict[str, Any]) -> ToolResult:
         tool = self._tools.get(name)
         if tool is None:
@@ -955,6 +1089,10 @@ class ToolRegistry:
                 error=f"Invalid arguments for {name}: expected a JSON object, "
                       f"got {type(args).__name__}",
             )
+
+        abort = self._preflight_result()
+        if abort is not None:
+            return abort
 
         # 参数类型强转（基于工具 schema）：模型常把数字/布尔写成字符串
         # （"50"、"false"），Python 的签名 bind 不报错但工具内部语义错误。
@@ -1007,31 +1145,57 @@ class ToolRegistry:
                 msg += f"\n正确用法（照抄这个形状）：{hint}"
             return ToolResult(success=False, error=msg)
 
-        try:
-            result = tool.run(**args)
-        except TypeError as e:
-            # 签名已通过 → 这里的 TypeError 是工具内部缺陷，如实报告。
-            logger.exception("tool %s raised TypeError internally (args=%s)",
-                             name, _redact_args(args))
-            return ToolResult(
-                success=False,
-                error=f"{name} failed internally (not an argument problem): "
-                      f"{type(e).__name__}: {e}",
-            )
-        except Exception as e:  # pragma: no cover - defensive
-            return ToolResult(success=False, error=f"{type(e).__name__}: {e}")
+        max_retries = max(0, int(getattr(tool, "max_retries", 0) or 0))
+        retry_re = getattr(tool, "retry_on", "") or ""
+        attempt = 0
+        while True:
+            try:
+                result = tool.run(**args)
+            except ToolCancelled as e:
+                return ToolResult(False, error=str(e), cancelled=True)
+            except TypeError as e:
+                # 签名已通过 → 这里的 TypeError 是工具内部缺陷，如实报告。
+                logger.exception("tool %s raised TypeError internally (args=%s)",
+                                 name, _redact_args(args))
+                return ToolResult(
+                    success=False,
+                    error=f"{name} failed internally (not an argument problem): "
+                          f"{type(e).__name__}: {e}",
+                )
+            except Exception as e:  # pragma: no cover - defensive
+                err = f"{type(e).__name__}: {e}"
+                if retry_re and attempt < max_retries:
+                    import re as _re
+                    if _re.search(retry_re, err, _re.I):
+                        attempt += 1
+                        abort = self._wait_before_retry(
+                            min(2.0, 0.5 * (2 ** (attempt - 1))))
+                        if abort is not None:
+                            return abort
+                        continue
+                return ToolResult(success=False, error=err)
 
-        if not isinstance(result, ToolResult):
-            # 自定义/第三方工具忘了返回 ToolResult（返回 None 或 str）时，
-            # 上层 `result.success` 会以 AttributeError 的形式炸开，且看不出
-            # 是哪个工具的锅。这里归一成明确的错误。
-            logger.error("tool %s returned %s instead of ToolResult",
-                         name, type(result).__name__)
-            return ToolResult(
-                success=False,
-                error=f"{name} returned {type(result).__name__} instead of ToolResult",
-            )
-        return result
+            if not isinstance(result, ToolResult):
+                # 自定义/第三方工具忘了返回 ToolResult（返回 None 或 str）时，
+                # 上层 `result.success` 会以 AttributeError 的形式炸开，且看不出
+                # 是哪个工具的锅。这里归一成明确的错误。
+                logger.error("tool %s returned %s instead of ToolResult",
+                             name, type(result).__name__)
+                return ToolResult(
+                    success=False,
+                    error=f"{name} returned {type(result).__name__} instead of ToolResult",
+                )
+            # 工具返回失败但声明了 retry_on：按错误文本决定是否再试。
+            if (not result.success and retry_re and attempt < max_retries):
+                import re as _re
+                if _re.search(retry_re, result.error or "", _re.I):
+                    attempt += 1
+                    abort = self._wait_before_retry(
+                        min(2.0, 0.5 * (2 ** (attempt - 1))))
+                    if abort is not None:
+                        return abort
+                    continue
+            return result
 
     @staticmethod
     def _signature_of(tool: "Tool") -> "inspect.Signature":

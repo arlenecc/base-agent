@@ -22,6 +22,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -912,6 +913,9 @@ class GraphMemoryStore:
 # LLM-based extraction: pull entities / relations / observations from text
 # ---------------------------------------------------------------------------
 
+_FACT_SOURCE_RE = re.compile(r"\[source:\s*(T\d+/tool\d+(?:\.result)?)\]", re.I)
+_TOOL_ANCHOR_RE = re.compile(r"\[T\d+/tool\d+(?:\.result)?\]")
+
 _EXTRACT_SYSTEM = """\
 Extract durable facts from the conversation as a knowledge graph. Return ONLY JSON:
 {
@@ -925,6 +929,11 @@ Rules:
   and raw tool output.
 - Skip the assistant's own tools/capabilities (no entities for "rag_tools", etc.).
 - Observations are short self-contained sentences still useful weeks later.
+- Every observation MUST end with a source anchor copied from the conversation,
+  e.g. "用户使用 PostgreSQL [source:T1/tool2.result]". An observation without a
+  source anchor, or whose anchor does not appear in the conversation, is not
+  evidence and MUST be omitted.
+- Relation labels follow the same rule: append a valid [source:...] anchor.
 - Canonical entity names ("PostgreSQL", not "postgres db").
 - Write observations in the same language as the conversation (mismatched
   language makes later semantic recall fail).
@@ -966,6 +975,7 @@ def extract_facts_via_llm(
 
     # Truncate to a reasonable window so we don't blow the context budget.
     text = conversation[:max_chars]
+    available_anchors = {a.strip("[]") for a in _TOOL_ANCHOR_RE.findall(text)}
 
     messages = [
         {"role": "system", "content": _EXTRACT_SYSTEM},
@@ -1008,7 +1018,15 @@ def extract_facts_via_llm(
                 raw_obs = [raw_obs]
             elif not isinstance(raw_obs, (list, tuple)):
                 raw_obs = []
-            obs = [str(o).strip() for o in raw_obs if o is not None and str(o).strip()]
+            raw_obs = [str(o).strip() for o in raw_obs
+                       if o is not None and str(o).strip()]
+            obs = []
+            for o in raw_obs:
+                match = _FACT_SOURCE_RE.search(o)
+                if match is None or match.group(1) not in available_anchors:
+                    # No Execution, No Memory: 没有可回指的工具证据就不落库。
+                    continue
+                obs.append(o)
             entities.append({
                 "name": name,
                 "type": str(ent.get("type", "") or ""),
@@ -1021,7 +1039,8 @@ def extract_facts_via_llm(
             src = str(rel.get("source", "") or "").strip()
             tgt = str(rel.get("target", "") or "").strip()
             lbl = str(rel.get("label", "") or "").strip()
-            if src and tgt and lbl:
+            match = _FACT_SOURCE_RE.search(lbl)
+            if src and tgt and match and match.group(1) in available_anchors:
                 relations.append({"source": src, "target": tgt, "label": lbl})
         return {"entities": entities, "relations": relations}
     except Exception as e:

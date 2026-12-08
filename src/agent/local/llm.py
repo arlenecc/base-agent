@@ -279,6 +279,39 @@ def _assistant_prompt_prefix(prompt: str) -> str:
     return prompt[idx + len(_ASSISTANT_MARK):]
 
 
+def _tool_call_arguments_to_mapping(
+        tool_calls: Any) -> Optional[List[Dict[str, Any]]]:
+    """把 OpenAI 风格的 ``arguments`` JSON 字符串转成模板需要的 mapping。
+
+    Qwen 系 chat template 用 ``tool_call.arguments|items`` 逐个渲染参数；
+    session 历史按 OpenAI 规范把 arguments 存成 JSON 字符串，直接渲染会抛
+    ``Can only get item pairs from a mapping``。仅本地模板需要这个转换，
+    HTTP 请求仍保留字符串。解析失败时保持原样，不当场改变既有行为。
+    """
+    if not isinstance(tool_calls, list):
+        return None
+    out: List[Dict[str, Any]] = []
+    changed = False
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            out.append(tc)
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+            try:
+                parsed = json.loads(fn["arguments"])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, dict):
+                tc = dict(tc)
+                fn = dict(fn)
+                fn["arguments"] = parsed
+                tc["function"] = fn
+                changed = True
+        out.append(tc)
+    return out if changed else None
+
+
 def _rebuild_raw_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """把带 ``raw_content`` 的 assistant 消息重建为「忠实于生成」的形状。
 
@@ -288,8 +321,11 @@ def _rebuild_raw_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     模板就会原样吐出 raw——含 think 标签与工具调用 XML，与生成时的 token 序列
     逐 token 一致（真实 tokenizer 实测 2600/2600 对齐）。
 
-    没有 raw_content 的消息（HTTP 后端历史、user/tool 消息）原样返回，
-    因此对 HTTP 后端零影响。
+    带 raw_content 的 assistant 必须**摘掉**结构化 ``tool_calls``：原始工具调用
+    XML 已在 raw 里，模板再按 tool_calls 渲一遍会重复，且 arguments 是 JSON
+    字符串时会触发 Jinja ``items`` 过滤器的 TypeError。没有 raw_content 的消息
+    （HTTP 后端历史、user/tool 消息）仍原样返回，只把 tool_calls.arguments
+    从 JSON 字符串转成 mapping 以适配本地模板。
     """
     if not messages:
         return messages
@@ -303,10 +339,20 @@ def _rebuild_raw_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
             nm["content"] = raw
             nm["reasoning_content"] = ""
             nm.pop("raw_content", None)
+            nm.pop("tool_calls", None)
             out.append(nm)
             changed = True
         else:
-            out.append(m)
+            normalized = (
+                _tool_call_arguments_to_mapping(m.get("tool_calls"))
+                if isinstance(m, dict) else None)
+            if normalized is not None:
+                nm = dict(m)
+                nm["tool_calls"] = normalized
+                out.append(nm)
+                changed = True
+            else:
+                out.append(m)
     return out if changed else messages
 
 

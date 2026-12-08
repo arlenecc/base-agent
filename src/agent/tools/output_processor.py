@@ -712,6 +712,16 @@ def process_output(
     combined = clean_out + ("\n[stderr]\n" + clean_err if clean_err else "")
     total_lines = len(combined.splitlines())
 
+    # P3 集成：harness/rules.json 声明式规则命中的提示（错误签名/命令模式）。
+    # 规则文件缺失 → 空列表，零开销；规则引擎不执行任何代码。
+    rule_hints: List[str] = []
+    try:
+        from ..rsi.rules import apply_rule_hints
+        rule_hints = apply_rule_hints(workspace, kind, command,
+                                      clean_out, clean_err, exit_code)
+    except Exception:  # pragma: no cover - 规则引擎故障不影响输出处理
+        rule_hints = []
+
     meta: Dict[str, Any] = {
         "exit_code": exit_code,
         "log_id": log_id,
@@ -734,6 +744,8 @@ def process_output(
         meta["hint"] = (
             f"完整输出（{len(combined)} 字 / {total_lines} 行），未压缩。"
             + (f"全量日志 log_id={log_id}（{log_path}）" if log_path else ""))
+        if rule_hints:
+            meta["hint"] += "；[rules] " + "；".join(rule_hints[:3])
         return meta
 
     # 分类
@@ -819,6 +831,9 @@ def process_output(
     # 结构化返回的行数统计：total（原始）+ kept（进上下文的），让模型对
     # 「看到了多少」有明确认知。
     meta["lines"]["kept"] = len(body.splitlines())
+    # P3：rules.json 命中的声明式提示（压缩路径同样追加）
+    if rule_hints:
+        meta["hint"] += "；[rules] " + "；".join(rule_hints[:3])
     return meta
 
 

@@ -653,6 +653,9 @@ class RagIngestTool(Tool):
 class RagToolsTool(_FanoutTool):
     """RAG 统一门面：op 分发到 search / outline / status / ingest。"""
 
+    # 只读 op 可并发；dispatcher 仍按 _PARALLEL_SAFE_OPS 逐 op 判定。
+    parallel_safe = True
+
     # op 级参数隔离：status 无参，ingest 只认 force，outline 只认 book_name。
     # 子工具 ingest/outline/status 都带 **kwargs，若不隔离会静默吞掉误传的
     # query/source 等参数，模型会以为检索生效了。

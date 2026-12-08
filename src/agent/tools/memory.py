@@ -18,7 +18,9 @@ from typing import Any, Dict, List
 
 from ..config import AgentConfig
 from ..memory import LongTermMemory, WorkMemory
-from .base import Tool, ToolRegistry, ToolResult, _FanoutTool
+from .base import (
+    Tool, ToolRegistry, ToolResult, _FanoutTool, raise_if_cancelled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -334,6 +336,9 @@ class LongMemoryTool(_FanoutTool):
     clear），合并后由 ``action`` 参数承载；``memory_search`` 直接是 op=search。
     """
 
+    # 只读 search 可并发；graph 写 op 由 dispatcher 的逐 op 白名单排除。
+    parallel_safe = True
+
     name = "long_memory"
     description = (
         "Long-term memory: op 'graph' for knowledge-graph CRUD, 'search' for "
@@ -350,6 +355,11 @@ class LongMemoryTool(_FanoutTool):
             "op": {"type": "string", "enum": ["graph", "search"]},
             "action": {
                 "type": "string",
+                "enum": [
+                    "create_entity", "delete_entity", "add_observations",
+                    "create_relation", "list_entities", "get_entity",
+                    "snapshot", "clear",
+                ],
                 "description": "graph 专用：create_entity/delete_entity/add_observations/create_relation/list_entities/get_entity/snapshot/clear",
             },
             "name": {"type": "string"},
@@ -394,6 +404,7 @@ class LongMemoryTool(_FanoutTool):
         return False
 
     def run(self, op: str = "", **kwargs) -> ToolResult:
+        raise_if_cancelled()
         op = (op or "").strip().lower()
         sub = self._sub_tools.get(op)
         if sub is None:

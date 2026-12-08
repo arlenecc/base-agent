@@ -197,6 +197,57 @@ def test_config_button_opens_detachable_config_dialog(qtbot, tmp_path, monkeypat
     assert win.base_url_edit.text() == "http://127.0.0.1:9/v1"
 
 
+def test_preload_does_not_start_worker_after_closing(qtbot, tmp_path, monkeypatch):
+    """关窗后预加载完成不能再新建 worker / 向 Bridge 发信号。"""
+    win = _make_window(tmp_path, monkeypatch)
+    qtbot.addWidget(win)
+    started = []
+    monkeypatch.setattr(win, "_start_worker", lambda: started.append(1) or True)
+
+    class _Client:
+        def _ensure_model(self):
+            return None
+
+    win._closing = True
+    win._preload_client(_Client(), "main", "main")
+    t = win._preload_threads["main"]
+    t.join(timeout=2.0)
+    assert not started
+
+
+def test_config_save_failure_rolls_back_snapshot(qtbot, tmp_path, monkeypatch):
+    """配置落盘失败必须可见，且内存配置回滚到旧值。"""
+    from PyQt6.QtWidgets import QMessageBox
+
+    win = _make_window(tmp_path, monkeypatch)
+    qtbot.addWidget(win)
+    old_model = win.config.model
+
+    def _boom(self, path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(AgentConfig, "save", _boom)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
+    win.model_combo.setCurrentText("should-not-apply")
+    win._on_apply_config()
+    assert win.config.model == old_model
+
+
+def test_gather_config_creates_snapshot_without_mutating_active_config(qtbot, tmp_path, monkeypatch):
+    """应用配置时构造新 AgentConfig，运行中的旧 agent 不被就地改写。"""
+    win = _make_window(tmp_path, monkeypatch)
+    qtbot.addWidget(win)
+    old = win.config
+    old_model = old.model
+
+    win.model_combo.setCurrentText("snapshot-model")
+    win._gather_config_from_widgets()
+
+    assert win.config is not old
+    assert win.config.model == "snapshot-model"
+    assert old.model == old_model
+
+
 def test_config_dialog_apply_rebuilds_agent(qtbot, tmp_path, monkeypatch):
     """在配置窗口里点「应用配置」必须真正生效（面板搬走不影响 gather/apply）。"""
     win = _make_window(tmp_path, monkeypatch)
@@ -211,6 +262,26 @@ def test_config_dialog_apply_rebuilds_agent(qtbot, tmp_path, monkeypatch):
     assert win.config.model == "test-model"
     assert win._agent is not None
     assert win.status_label.text() == "配置已应用"
+
+
+def test_config_dialog_rsi_checkbox_toggles_mode(qtbot, tmp_path, monkeypatch):
+    """高级配置区「启用RSI」点选框：勾选启用（auto）、取消关闭（off）。"""
+    win = _make_window(tmp_path, monkeypatch)
+    qtbot.addWidget(win)
+
+    assert win.config.rsi_mode == "off"
+    assert not win.rsi_enable_chk.isChecked()
+    assert win._agent.rsi_manager is None
+
+    win.rsi_enable_chk.setChecked(True)
+    win._on_apply_config()
+    assert win.config.rsi_mode == "auto"
+    assert win._agent.rsi_manager is not None
+
+    win.rsi_enable_chk.setChecked(False)
+    win._on_apply_config()
+    assert win.config.rsi_mode == "off"
+    assert win._agent.rsi_manager is None
 
 
 def test_load_model_button_shows_ready_state(qtbot, tmp_path, monkeypatch):

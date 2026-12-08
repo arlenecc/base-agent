@@ -482,6 +482,24 @@ class AgentConfig:
     #     "headers": {"Authorization": "Bearer ..."}}]
     mcp_servers: list = field(default_factory=list)
 
+    # ---- RSI（递归自我改进，参考 Harness2，见 docs/rsi_design.md）----
+    # 触发模式：off（默认，零开销）/ auto（仅重复失败/纠正信号触发，受每日
+    # 限额）/ on（用户显式指令触发）。
+    rsi_mode: str = "off"
+    # 任务级递归预算 k：1 = 单对比步（1 参考 + 2 探针 + 1 采纳重跑）；
+    # k>1 走并行递归（agg，k 路候选 + k 路独立组合）或顺序递归（seq）。
+    rsi_k: int = 1
+    # auto 模式每日改进次数上限（每次改进 ≈ 4 次完整回放 + 3 个编辑会话）。
+    rsi_auto_max_per_day: int = 3
+    # 编辑器会话（INV/DOM/组合/反思）的最大轮数。
+    rsi_editor_max_iterations: int = 30
+
+    # ---- 结构化 trace（见 src/agent/trace.py）----
+    # 把每轮关键事件（run/tool/consolidate/guard/exit/rsi）写成 JSONL，落在
+    # <workspace>/logs/trace-<date>.jsonl。默认开启：单条事件几十字节，8MB
+    # 轮转；设 False 或环境变量 BASE_AGENT_TRACE=0 可完全关闭（零 IO）。
+    trace_enabled: bool = True
+
     # ---- RAG MCP 服务（2025 streamable-HTTP）----
     # 将 RAG 能力以 MCP 工具形式对外暴露，供其它大模型应用对接使用。默认关闭。
     rag_mcp_enabled: bool = False
@@ -513,7 +531,9 @@ class AgentConfig:
                    "rag_reading_top_n", "rag_reading_chunk_max",
                    "rag_reading_chunk_min",
                    "rag_decision_coarse_k", "rag_decision_core_top",
-                   "rag_decision_top_n")
+                   "rag_decision_top_n",
+                   "rsi_k", "rsi_auto_max_per_day",
+                   "rsi_editor_max_iterations")
     _FLOAT_FIELDS = ("temperature", "top_p", "min_p", "repetition_penalty",
                      "request_timeout", "context_shrink_ratio",
                      "rag_rerank_min_similarity",
@@ -542,7 +562,8 @@ class AgentConfig:
                    "rag_mcp_scope", "rag_kg_strategy", "rag_kg_extractor",
                    "rag_reading_model_dir",
                    "rag_mode", "rag_decision_model_backend",
-                   "rag_decision_model_path", "rag_partitions")
+                   "rag_decision_model_path", "rag_partitions",
+                   "rsi_mode")
     _BOOL_FIELDS = ("rag_rerank_enabled", "rag_auto_ingest", "always_confirm_code",
                     "rag_ocr_coreml", "rag_ocr_preprocess", "rag_ocr_binarize",
                     "rag_ocr_scale_dynamic", "aux_llm_enabled",
@@ -562,7 +583,8 @@ class AgentConfig:
                     "rag_multi_decision_mode",
                     "memory_system_enabled",
                     "memory_fact_extract_enabled",
-                    "memory_turn_fact_extract_enabled")
+                    "memory_turn_fact_extract_enabled",
+                    "trace_enabled")
 
     def __post_init__(self) -> None:
         """构造期即归一多知识分区（_migrate 只在 load() 路径触发）。"""

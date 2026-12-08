@@ -8,7 +8,7 @@ import pytest
 
 from agent.agent import AgentCallbacks
 from agent.config import AgentConfig
-from agent.tools import ToolRegistry
+from agent.tools import Tool, ToolRegistry, ToolResult
 
 
 def _reg(config, callbacks=None):
@@ -165,6 +165,42 @@ def test_code_run_cannot_escape_workspace(config):
     res = reg.execute("code_run", {"code": code})
     assert not res.success
     assert not os.path.exists(outside)
+
+
+def test_code_run_blocks_symlink_two_step_escape(config):
+    """先建外部 symlink 再删工作区内链接的两步越界必须被拦下。"""
+    reg = _reg(config)
+    outside = os.path.join(os.path.dirname(config.workspace), "symlink_target.txt")
+    with open(outside, "w", encoding="utf-8") as f:
+        f.write("keep")
+    try:
+        code = (
+            "import os\n"
+            f"os.symlink({outside!r}, 'pwn')\n"
+            "os.remove('pwn')\n"
+        )
+        res = reg.execute("code_run", {"code": code})
+        assert not res.success
+        assert os.path.exists(outside)
+    finally:
+        if os.path.exists(outside):
+            os.remove(outside)
+
+
+def test_code_run_blocks_direct_outside_remove(config):
+    """os.remove/shutil 等非 open API 也必须受工作区边界约束。"""
+    reg = _reg(config)
+    outside = os.path.join(os.path.dirname(config.workspace), "remove_target.txt")
+    with open(outside, "w", encoding="utf-8") as f:
+        f.write("keep")
+    try:
+        res = reg.execute("code_run", {
+            "code": f"import os\nos.remove({outside!r})"})
+        assert not res.success
+        assert os.path.exists(outside)
+    finally:
+        if os.path.exists(outside):
+            os.remove(outside)
 
 
 def test_code_run_timeout_kills_infinite_loop(config):
@@ -415,6 +451,187 @@ def test_registry_exposes_function_schemas(config):
         "long_memory", "skill_tools",
     }
     assert expected <= names
+
+
+def test_registry_preflight_cancel_and_deadline(config):
+    """取消/deadline 是控制流结果：工具不启动，也不伪装成普通失败。"""
+    import time as _time
+
+    from agent.tools.base import (
+        reset_tool_execution_context, set_tool_execution_context,
+    )
+
+    class CountingTool(Tool):
+        name = "counting"
+        description = "test"
+        parameters = {"type": "object", "properties": {}}
+
+        def __init__(self):
+            self.calls = 0
+
+        def run(self):
+            self.calls += 1
+            return ToolResult(True, output="ok")
+
+    reg = _reg(config)
+    tool = CountingTool()
+    reg._tools["counting"] = tool
+
+    tokens = set_tool_execution_context(lambda: True, None)
+    try:
+        res = reg.execute("counting", {})
+    finally:
+        reset_tool_execution_context(tokens)
+    assert res.cancelled is True and tool.calls == 0
+
+    tokens = set_tool_execution_context(None, _time.monotonic() - 1)
+    try:
+        res = reg.execute("counting", {})
+    finally:
+        reset_tool_execution_context(tokens)
+    assert res.deadline_exceeded is True and tool.calls == 0
+
+
+def test_file_write_checks_cancel_before_side_effect(config, monkeypatch):
+    """工具内部在写入前也要服从取消，不能只靠注册表入口检查。"""
+    from agent.tools.base import (
+        ToolRegistry as _TR, reset_tool_execution_context,
+        set_tool_execution_context,
+    )
+
+    monkeypatch.setattr(_TR, "_preflight_result", staticmethod(lambda: None))
+    reg = _reg(config)
+    tokens = set_tool_execution_context(lambda: True, None)
+    try:
+        res = reg.execute("file_tools", {
+            "op": "write", "path": "canceled.txt", "content": "x"})
+    finally:
+        reset_tool_execution_context(tokens)
+    assert res.cancelled is True
+    assert not os.path.exists(os.path.join(config.workspace, "canceled.txt"))
+
+
+def test_registry_retry_backoff_is_cancellable(config):
+    """重试退避期间用户取消：不再发起第二次工具调用。"""
+    from agent.tools.base import (
+        reset_tool_execution_context, set_tool_execution_context,
+    )
+
+    calls = []
+
+    class FlakyTool(Tool):
+        name = "flaky_cancel"
+        description = "test"
+        parameters = {"type": "object", "properties": {}}
+        retry_on = "temporary"
+        max_retries = 3
+
+        def run(self):
+            calls.append(1)
+            return ToolResult(False, error="temporary failure")
+
+    reg = _reg(config)
+    reg._tools["flaky_cancel"] = FlakyTool()
+    tokens = set_tool_execution_context(lambda: len(calls) >= 1, None)
+    try:
+        res = reg.execute("flaky_cancel", {})
+    finally:
+        reset_tool_execution_context(tokens)
+    assert len(calls) == 1
+    assert res.cancelled is True
+
+
+def test_builtin_tools_declare_parallel_safe(config):
+    """只读内置工具必须自己声明并行能力，不再全靠 agent.py 白名单。"""
+    reg = _reg(config)
+    try:
+        for name in ("web_scan", "rag_tools", "skill_tools", "long_memory"):
+            assert bool(getattr(reg.get(name), "parallel_safe", False)), name
+        assert "schedule_tools" not in (
+            "web_scan", "rag_tools", "skill_tools", "long_memory")
+    finally:
+        reg.shutdown()
+
+
+def test_facade_schemas_state_per_op_arguments(config):
+    """合并工具必须把每个 op 的必填/选填与枚举写进模型可见的 schema。"""
+    reg = _reg(config)
+    by_name = {
+        s["function"]["name"]: s["function"]
+        for s in reg.schemas()
+    }
+    file_desc = by_name["file_tools"]["description"]
+    assert "arguments marked ? are optional" in file_desc
+    assert "mixing parameters from other ops is rejected" in file_desc
+    assert "- read(path, offset?, limit?, tail?)" in file_desc
+
+    web = by_name["web_scan"]
+    assert "8000 chars" in web["description"]
+    assert "Private/loopback hosts are blocked" in web["description"]
+    assert "Absolute http(s) URL" in web["parameters"]["properties"]["url"]["description"]
+
+    action = by_name["long_memory"]["parameters"]["properties"]["action"]
+    assert set(action["enum"]) == {
+        "create_entity", "delete_entity", "add_observations",
+        "create_relation", "list_entities", "get_entity",
+        "snapshot", "clear",
+    }
+
+
+def test_registry_retries_only_matching_tool_errors(config, monkeypatch):
+    """声明 retry_on 的工具按错误文本重试；未命中/超次数即时返回。"""
+    import time as _time
+
+    monkeypatch.setattr(_time, "sleep", lambda _seconds: None)
+
+    class FlakyTool(Tool):
+        name = "flaky"
+        description = "test retry"
+        parameters = {"type": "object", "properties": {}}
+        retry_on = r"temporary"
+        max_retries = 1
+
+        def __init__(self, mode):
+            self.mode = mode
+            self.calls = 0
+
+        def run(self):
+            self.calls += 1
+            if self.calls == 1:
+                if self.mode == "exception":
+                    raise RuntimeError("temporary outage")
+                return ToolResult(False, error="temporary failure")
+            return ToolResult(True, output=f"ok-{self.calls}")
+
+    class AlwaysFailsTool(FlakyTool):
+        def run(self):
+            self.calls += 1
+            raise RuntimeError("temporary outage")
+
+    reg = _reg(config)
+    for mode in ("exception", "failed_result"):
+        tool = FlakyTool(mode)
+        reg._tools["flaky"] = tool
+        res = reg.execute("flaky", {})
+        assert res.success and res.output == "ok-2"
+        assert tool.calls == 2
+
+    always = AlwaysFailsTool("exception")
+    reg._tools["flaky"] = always
+    res = reg.execute("flaky", {})
+    assert not res.success
+    assert "temporary outage" in res.error
+    assert always.calls == 2  # 首次 + 1 次重试，不无限重试
+
+    class UnmatchedTool(FlakyTool):
+        def run(self):
+            self.calls += 1
+            return ToolResult(False, error="permanent error")
+
+    unmatched = UnmatchedTool("unmatched")
+    reg._tools["flaky"] = unmatched
+    res = reg.execute("flaky", {})
+    assert not res.success and unmatched.calls == 1
 
 
 # ---------------------------------------------------------------------------

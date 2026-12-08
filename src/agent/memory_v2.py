@@ -423,6 +423,8 @@ def long_term_update_payload(transcript: str, focus: str, layout: MemoryLayout) 
                    "\n（若 L0/L1 未常驻，按本回执的 decision_tree / "
                    "write_rules 执行，无需先读常驻提示。）"),
         "transcript": (transcript or "")[-4000:],
+        "evidence_anchors": sorted({a.strip("[]")
+                                    for a in _FACT_ANCHOR_RE.findall(transcript or "")}),
         "decision_tree": (
             "按下列 decision_tree / write_rules 直接归类即可（不依赖 L0/L1 常驻）；"
             "如需完整细则可 file_read('memory/memory_management_sop.md')，文件不存在时"
@@ -432,6 +434,11 @@ def long_term_update_payload(transcript: str, focus: str, layout: MemoryLayout) 
         ),
         "write_rules": [
             "只写经工具验证成功的信息；No Execution, No Memory",
+            "每条事实必须能在 transcript 里指到一次具体工具调用（工具名+关键参数+结果）；"
+            "指不出来源的一律不写——猜测和模型推理不是证据",
+            "写入 L2/L3 的每一条事实行尾必须附 [source:T#/tool#] 或 "
+            "[source:T#/tool#.result]；锚点必须出现在 evidence_anchors 中，"
+            "否则该行不写",
             "先 file_read 再 patch；memory 下文件只能追加/少量 patch，禁整文件 overwrite 或 code_run",
             "L2/L3 写完后内核会自动同步 L1 索引并重新注入 system prompt",
             "禁止：临时状态、推理过程、未验证信息、通用常识、易重建细节、模型推测",
@@ -789,25 +796,47 @@ def fact_extract_state_path(layout: MemoryLayout) -> str:
     return os.path.join(layout.raw_dir, _FACT_STATE_FILENAME)
 
 
-def _session_text_for_facts(raw: str) -> str:
-    """从 raw_session 文本中剥离 SYSTEM/TOOLS，只留 USER + ASSISTANT_RESPONSE。
+_FACT_ANCHOR_RE = re.compile(r"\[T\d+/tool\d+(?:\.result)?\]")
 
-    按 TURN_RE 分段，逐轮取 USER 与 ASSISTANT_RESPONSE 段，避免把工具输出
-    （可能很长且与事实无关）送进抽取 LLM。
+
+def _session_text_for_facts(raw: str) -> str:
+    """抽取器输入：保留 USER / ASSISTANT_RESPONSE / 带锚点的工具证据。
+
+    旧实现直接剥掉 TOOLS 段，但写入规则要求「每条事实指到一次具体工具
+    调用」——输入里没有证据，规则无法被满足。这里保留工具调用/结果摘要，
+    并给每个调用分配 ``[T#/tool#]`` / ``[T#/tool#.result]`` 锚点，供事实
+    行尾 ``[source: ...]`` 引用。
     """
     if not raw:
         return ""
     parts: list[str] = []
-    sections = re.split(r"^## \[T\d+\][^\n]*\n", raw, flags=re.M)
-    for block in sections[1:] or [raw]:
+    pieces = re.split(r"(^## \[T(\d+)\][^\n]*\n)", raw, flags=re.M)
+    blocks: List[tuple] = []
+    for i in range(1, len(pieces) - 2, 3):
+        blocks.append((pieces[i + 1], pieces[i + 2]))
+    if not blocks:
+        blocks.append(("0", raw))
+    for turn, block in blocks:
         kept: list[str] = []
         cur = ""
+        tool_idx = 0
         for line in block.splitlines():
             if line.startswith("### "):
                 cur = line.strip()
                 continue
-            if cur in ("### USER", "### AGENT", "### ASSISTANT_RESPONSE") and line.strip():
+            if not line.strip():
+                continue
+            if cur in ("### USER", "### AGENT", "### ASSISTANT_RESPONSE"):
                 kept.append(line.strip())
+            elif cur == "### TOOLS":
+                if line.startswith("- call "):
+                    tool_idx += 1
+                    kept.append(f"[T{turn}/tool{tool_idx}] {line[2:].strip()}")
+                elif line.startswith("- result "):
+                    anchor = f"[T{turn}/tool{max(1, tool_idx)}.result]"
+                    kept.append(f"{anchor} {line[2:].strip()}")
+                else:
+                    kept.append(line.strip())
         if kept:
             parts.append("\n".join(kept))
     text = "\n\n".join(parts).strip()

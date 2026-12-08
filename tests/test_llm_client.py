@@ -212,3 +212,143 @@ def test_chat_stream_handles_empty_done_marker_only():
     done = [e for e in events if e.type == "done"]
     assert len(done) == 1
     assert done[0].tool_calls == [] and done[0].usage == {}
+
+
+# ---------------------------------------------------------------------------
+# 瞬时失败重试（429 / 5xx / 传输层错误）
+# ---------------------------------------------------------------------------
+
+def _fast_retry(monkeypatch):
+    from agent import llm_client as mod
+    monkeypatch.setattr(mod, "_RETRY_BASE_DELAY", 0.01)
+    monkeypatch.setattr(mod, "_RETRY_MAX_DELAY", 0.05)
+
+
+def test_chat_stream_marks_truncated_without_done():
+    """服务端提前 EOF 不能伪装成完整回复：done 事件必须带 truncated。"""
+    partial = _FakeResponse([
+        b'data: {"choices":[{"index":0,"delta":{"content":"half"}}]}\n\n'])
+    client = _make_client([("POST", "/chat/completions", partial)])
+    events = list(client.chat_stream([{"role": "user", "content": "hi"}]))
+    assert "".join(e.content for e in events if e.type == "content") == "half"
+    assert events[-1].type == "done" and events[-1].truncated is True
+
+
+def test_chat_stream_accepts_local_compatible_kwargs():
+    """网络后端 chat_stream 必须接受与 LocalLLMClient 相同的调用签名。"""
+    ok = _FakeResponse(_sse_lines(
+        {"choices": [{"delta": {"content": "ok"}, "index": 0}]}))
+    client = _make_client([("POST", "/chat/completions", ok)])
+    events = list(client.chat_stream(
+        [{"role": "user", "content": "hi"}],
+        enable_thinking=False, max_tokens=17, kv_group="aux"))
+    assert "".join(e.content for e in events if e.type == "content") == "ok"
+    assert events[-1].truncated is False
+
+
+def test_chat_stream_retries_on_429_then_succeeds(monkeypatch):
+    _fast_retry(monkeypatch)
+    from agent.llm_client import LLMError
+    rate_limited = _FakeResponse([b'{"error":"rate limit"}'], status_code=429)
+    ok = _FakeResponse(_sse_lines(
+        {"choices": [{"delta": {"content": "hi"}, "index": 0}]}))
+    client = _make_client([("POST", "/chat/completions", rate_limited),
+                           ("POST", "/chat/completions", ok)])
+
+    events = list(client.chat_stream([{"role": "user", "content": "hi"}]))
+
+    assert "".join(e.content for e in events if e.type == "content") == "hi"
+    assert len(client._http.calls) == 2
+    assert not isinstance(events, LLMError)
+
+
+def test_chat_stream_does_not_retry_on_4xx(monkeypatch):
+    _fast_retry(monkeypatch)
+    from agent.llm_client import LLMError
+    bad = _FakeResponse([b'{"error":"bad request"}'], status_code=400)
+    client = _make_client([("POST", "/chat/completions", bad)])
+
+    with pytest.raises(LLMError) as exc:
+        list(client.chat_stream([{"role": "user", "content": "hi"}]))
+
+    assert exc.value.status == 400
+    assert exc.value.retryable is False
+    assert len(client._http.calls) == 1
+
+
+def test_chat_stream_retries_transport_error_before_first_event(monkeypatch):
+    _fast_retry(monkeypatch)
+    import httpx
+    from agent.llm_client import LLMError
+
+    class _Boom:
+        status_code = 200
+        headers = {}
+
+        def read(self):
+            return b""
+
+        def iter_lines(self):
+            raise httpx.ReadTimeout("stalled")
+            yield b""  # pragma: no cover - 生成器声明
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    ok = _FakeResponse(_sse_lines(
+        {"choices": [{"delta": {"content": "ok"}, "index": 0}]}))
+    client = _make_client([("POST", "/chat/completions", _Boom()),
+                           ("POST", "/chat/completions", ok)])
+
+    events = list(client.chat_stream([{"role": "user", "content": "hi"}]))
+    assert "".join(e.content for e in events if e.type == "content") == "ok"
+    assert len(client._http.calls) == 2
+
+
+def test_chat_stream_does_not_retry_after_content_emitted(monkeypatch):
+    """已吐过内容后断流：重试会把两段输出拼在一起，必须直接失败。"""
+    _fast_retry(monkeypatch)
+    import httpx
+    from agent.llm_client import LLMError
+
+    class _HalfThenBoom:
+        status_code = 200
+        headers = {}
+
+        def read(self):
+            return b""
+
+        def iter_lines(self):
+            yield b'data: {"choices":[{"delta":{"content":"par"}}]}'
+            raise httpx.ReadTimeout("stalled")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    client = _make_client([("POST", "/chat/completions", _HalfThenBoom())])
+
+    with pytest.raises(LLMError) as exc:
+        list(client.chat_stream([{"role": "user", "content": "hi"}]))
+
+    assert exc.value.retryable is True
+    assert exc.value.retried == 0
+    assert len(client._http.calls) == 1
+
+
+def test_chat_stream_aborts_backoff_when_cancelled(monkeypatch):
+    _fast_retry(monkeypatch)
+    from agent.llm_client import LLMError
+    rate_limited = _FakeResponse([b"{}"], status_code=503)
+    client = _make_client([("POST", "/chat/completions", rate_limited)])
+    client.cancel_check = lambda: True
+
+    with pytest.raises(LLMError):
+        list(client.chat_stream([{"role": "user", "content": "hi"}]))
+
+    assert len(client._http.calls) == 1

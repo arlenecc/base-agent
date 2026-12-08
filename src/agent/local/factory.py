@@ -13,9 +13,14 @@
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# vector_store 的 provider / 维度 / 阈值是进程级全局；配置热更新与后台
+# 同步/构建可能并发，必须串行切换，避免“入库用旧维度、查询用新维度”。
+_RAG_GLOBAL_LOCK = threading.RLock()
 
 
 def _provider(value: Any, default: str) -> str:
@@ -127,6 +132,12 @@ def build_aux_llm_client(config) -> Any:
 # ---------------------------------------------------------------------------
 
 def configure_local_models(config) -> None:
+    """带锁的 vector_store 全局开关同步（配置热更新/后台任务共用）。"""
+    with _RAG_GLOBAL_LOCK:
+        _configure_local_models_locked(config)
+
+
+def _configure_local_models_locked(config) -> None:
     """把 config 里的 provider 选择同步到 vector_store 的模块级开关。
 
     在 ``main_window`` 重建 agent / 初始化 RAG 引擎前调用一次即可，之后

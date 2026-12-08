@@ -45,6 +45,59 @@ def test_rebuild_uses_raw_as_content():
     assert out[3] == {"role": "user", "content": "u2"}
 
 
+def test_rebuild_drops_tool_calls_when_raw_present():
+    """raw_content 已含工具调用 XML，不能再按结构化 tool_calls 渲一遍。
+
+    Qwen 模板会把 arguments（JSON 字符串）交给 ``items`` 过滤器，报
+    ``Can only get item pairs from a mapping``；即使转成 dict，也会把工具调用
+    重复渲染一次，破坏跨轮 KV 前缀。
+    """
+    raw = ("<think>查一下</think>\n\n"
+           "<tool_call>\n<function=rag_tools>\n<parameter=op>\nstatus\n"
+           "</parameter>\n</function>\n</tool_call>")
+    msgs = [
+        {"role": "user", "content": "知识库里有什么"},
+        {"role": "assistant", "content": "", "raw_content": raw,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "rag_tools",
+                                      "arguments": '{"op": "status"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "rag_tools",
+         "content": "知识库状态"},
+    ]
+    out = _rebuild_raw_messages(msgs)
+    a = out[1]
+    assert a["content"] == raw
+    assert a["reasoning_content"] == ""
+    assert "raw_content" not in a
+    assert "tool_calls" not in a
+    assert out[2] == msgs[2]
+
+
+def test_rebuild_coerces_tool_call_arguments_without_raw():
+    """没有 raw_content 但带历史工具调用时，arguments 转 mapping 供模板渲染。"""
+    msgs = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "rag_tools",
+                          "arguments": '{"op": "status"}'}}]},
+    ]
+    out = _rebuild_raw_messages(msgs)
+    assert out is not msgs
+    assert out[0]["tool_calls"][0]["function"]["arguments"] == {"op": "status"}
+    # 原消息不被就地修改（HTTP 后端仍需要 JSON 字符串）
+    assert msgs[0]["tool_calls"][0]["function"]["arguments"] == '{"op": "status"}'
+
+
+def test_rebuild_keeps_invalid_tool_call_arguments_as_is():
+    """无效 JSON 不猜、不改，避免掩盖上游格式错误。"""
+    msgs = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "rag_tools", "arguments": "{oops"}}]},
+    ]
+    assert _rebuild_raw_messages(msgs) is msgs
+
+
 def test_rebuild_noop_without_raw():
     """没有 raw_content（HTTP 后端历史）→ 原样返回，连对象都不重建。"""
     msgs = [
