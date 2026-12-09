@@ -1,6 +1,7 @@
 """Tool base class, registry, and exports."""
 from __future__ import annotations
 
+import concurrent.futures
 import contextvars
 import inspect
 import json
@@ -8,11 +9,47 @@ import logging
 import os
 import threading
 import time
+import uuid
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from ..config import AgentConfig
+
+# 故障注入：仅通过 BASE_AGENT_FAILPOINTS 环境变量启用，格式
+# {"tool_name:before": {"delay": 0.1, "error": "boom", "rate": 1.0}}
+# 供 CI/预发验证重试、取消与降级路径；生产不设置时零开销。
+def _load_failpoints() -> Dict[str, Dict[str, Any]]:
+    try:
+        raw = os.environ.get("BASE_AGENT_FAILPOINTS", "")
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+_FAILPOINTS = _load_failpoints()
+
+
+def _failpoint(name: str, stage: str) -> None:
+    import random
+
+    fp = _FAILPOINTS.get(f"{name}:{stage}") or {}
+    if not fp:
+        return
+    if float(fp.get("rate", 1.0)) < random.random():
+        return
+    delay = float(fp.get("delay", 0) or 0)
+    if delay > 0:
+        cancel_check = current_cancel_check()
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if callable(cancel_check) and cancel_check():
+                raise ToolCancelled("cancelled during injected delay")
+            time.sleep(min(0.05, deadline - time.monotonic()))
+    err = str(fp.get("error", "") or "")
+    if err:
+        raise RuntimeError(f"[failpoint:{name}:{stage}] {err}")
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +151,11 @@ class Tool:
     # max_retries 次（指数退避 0.5/1/2s）。工具内部已有重试的不声明。
     retry_on: str = ""
     max_retries: int = 0
+    # 治理声明：timeout_s 为 0 表示工具自管；permission_domains 用于最小权限
+    # 审计；idempotent=False 的工具绝不自动重试（防重复副作用）。
+    timeout_s: float = 0.0
+    permission_domains: frozenset = frozenset()
+    idempotent: bool = False
 
     def run(self, **kwargs) -> ToolResult:  # pragma: no cover - abstract
         raise NotImplementedError
@@ -395,6 +437,7 @@ class ToolRegistry:
                  connect_mcp: bool = True):
         self.config = config
         self.callbacks = callbacks
+        self._owner_id = uuid.uuid4().hex[:12]  # shutdown 只回收本 registry 的进程
         # 辅助模型客户端惰性获取器：由 Agent 注入（aux 在运行时才加载/可卸载），
         # RAG 工具用它把检索分片交给辅助模型先归纳精简。为 None 时跳过精简。
         self._aux_llm_getter = aux_llm_getter
@@ -513,6 +556,20 @@ class ToolRegistry:
         threading.Thread(target=self._connect_mcp_servers, args=(mcp_servers,),
                          daemon=True, name="mcp-connect").start()
 
+    def _drop_mcp_client(self, client) -> None:
+        """异常路径回收 MCP 连接，避免 stdio 子进程/HTTP 会话泄漏。"""
+        if client is None:
+            return
+        try:
+            if client in self._mcp_clients:
+                self._mcp_clients.remove(client)
+        except Exception:
+            pass
+        try:
+            client.stop()
+        except Exception:
+            pass
+
     def _connect_mcp_servers(self, mcp_servers: list) -> None:
         from .mcp_client import MCPClient, MCPError
         from .mcp_tool import MCPTool
@@ -531,6 +588,7 @@ class ToolRegistry:
                     list(server_cfg.keys()))
                 continue
 
+            client = None
             try:
                 # command → stdio 子进程（旧配置，继续兼容）；url → fastmcp
                 # 的 streamable-HTTP（默认）或 SSE 远程 server。transport /
@@ -561,11 +619,13 @@ class ToolRegistry:
                         continue
                     candidate = t.name
                     if candidate in self._tools or candidate in staged:
-                        # 重名不再静默吞掉：加 server 前缀保留第二个工具。
-                        candidate = f"{name}_{candidate}"
+                        # 重名不再静默吞掉：用确定性命名空间保留第二个工具。
+                        safe_server = ("".join(
+                            c if c.isalnum() else "_" for c in name))[:40] or "server"
+                        candidate = f"mcp__{safe_server}__{candidate}"
                         suffix = 2
                         while candidate in self._tools or candidate in staged:
-                            candidate = f"{name}_{t.name}_{suffix}"
+                            candidate = f"mcp__{safe_server}__{t.name}_{suffix}"
                             suffix += 1
                         logger.warning(
                             "MCP tool %s from server '%s' renamed to %s "
@@ -600,8 +660,10 @@ class ToolRegistry:
                             logger.warning("MCP tools-changed callback error: %s", e)
             except MCPError as e:
                 logger.warning("MCP server '%s' init failed: %s", name, e)
+                self._drop_mcp_client(client)
             except Exception as e:
                 logger.warning("MCP server '%s' unexpected error: %s", name, e)
+                self._drop_mcp_client(client)
 
     def _register_rag_tools(self) -> None:
         """Initialize RAG engine and register RAG tools."""
@@ -918,7 +980,7 @@ class ToolRegistry:
         # 孤儿，继续占 CPU/磁盘/端口直到自身超时。
         try:
             from .shell_run import kill_all_running_procs
-            killed = kill_all_running_procs()
+            killed = kill_all_running_procs(self._owner_id)
             if killed:
                 logger.info("ToolRegistry.shutdown: 回收 %d 个在跑的 shell_run 子进程", killed)
         except Exception as e:
@@ -1077,6 +1139,24 @@ class ToolRegistry:
                 return None
             time.sleep(min(0.05, remaining))
 
+    @staticmethod
+    def _run_tool_once(tool: Tool, args: Dict[str, Any]) -> ToolResult:
+        """按工具声明的 timeout_s 执行一次；超时返回错误（线程可能仍在跑）。"""
+        _failpoint(str(getattr(tool, "name", "")), "before")
+        timeout = float(getattr(tool, "timeout_s", 0) or 0)
+        if timeout <= 0:
+            return tool.run(**args)
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            future = pool.submit(tool.run, **args)
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            return ToolResult(False, error=(
+                f"{getattr(tool, 'name', 'tool')} exceeded declared timeout "
+                f"{timeout:g}s (execution may still be running)"))
+        finally:
+            pool.shutdown(wait=False)
+
     def execute(self, name: str, args: Dict[str, Any]) -> ToolResult:
         tool = self._tools.get(name)
         if tool is None:
@@ -1150,7 +1230,7 @@ class ToolRegistry:
         attempt = 0
         while True:
             try:
-                result = tool.run(**args)
+                result = self._run_tool_once(tool, args)
             except ToolCancelled as e:
                 return ToolResult(False, error=str(e), cancelled=True)
             except TypeError as e:
@@ -1164,7 +1244,8 @@ class ToolRegistry:
                 )
             except Exception as e:  # pragma: no cover - defensive
                 err = f"{type(e).__name__}: {e}"
-                if retry_re and attempt < max_retries:
+                if (retry_re and attempt < max_retries
+                        and bool(getattr(tool, "idempotent", False))):
                     import re as _re
                     if _re.search(retry_re, err, _re.I):
                         attempt += 1
@@ -1186,7 +1267,8 @@ class ToolRegistry:
                     error=f"{name} returned {type(result).__name__} instead of ToolResult",
                 )
             # 工具返回失败但声明了 retry_on：按错误文本决定是否再试。
-            if (not result.success and retry_re and attempt < max_retries):
+            if (not result.success and retry_re and attempt < max_retries
+                    and bool(getattr(tool, "idempotent", False))):
                 import re as _re
                 if _re.search(retry_re, result.error or "", _re.I):
                     attempt += 1
@@ -1195,6 +1277,8 @@ class ToolRegistry:
                     if abort is not None:
                         return abort
                     continue
+            if result.success:
+                _failpoint(name, "after")
             return result
 
     @staticmethod

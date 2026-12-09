@@ -82,7 +82,7 @@ base-agent 是交互式本地 agent，不能像 benchmark 那样对每个任务�
 - `config.rsi = "off" | "auto" | "on"`；
 - `auto`：仅当任务出现**重复失败 / 用户纠正 / 超时**时触发（复用内核现有 `failure_snapshot` 记账判定）；
 - 显式用户指令触发（如「优化一下这个任务的处理方式」）；
-- **shadow 模式**：优化在后台进行，不阻塞用户交互，结果以 diff 形式提交用户确认后生效。
+- **shadow 模式**：优化在后台进行，不阻塞用户交互；采纳后自动写回并留 git/备份历史，用户可随时通过「变更历史/回滚」撤销。
 
 #### 参考执行与回放（replay seam）
 
@@ -180,7 +180,7 @@ Harness2 的 `adapter.execute` 对应 base-agent 的**回放器**（新模块 `r
 
 ## 8. 实现对照（2026-12-03）
 
-实现位置：`src/agent/rsi/`（新包）+ 少量既有文件集成。测试：`tests/test_rsi.py`（25 用例）。
+实现位置：`src/agent/rsi/`（新包）+ 少量既有文件集成。测试：`tests/test_rsi.py`（用例数随回归持续增加，以实际文件为准）。
 
 ### 模块与阶段对应
 

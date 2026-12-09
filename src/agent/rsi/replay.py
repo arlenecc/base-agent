@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import time
@@ -25,6 +26,31 @@ _CLONE_IGNORE = {
     "node_modules", "__pycache__", "library", "harness", ".rsi", "raw_sessions",
     ".delegate",
 }
+
+_BASELINE_FILE = ".rsi-artifact-baseline.json"
+
+
+def _write_baseline(root: Path) -> None:
+    """记录克隆执行前的文件 (mtime_ns,size)，供工件差异识别。"""
+    baseline: Dict[str, List[int]] = {}
+    for current, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in _CLONE_IGNORE]
+        for name in files:
+            if name == _BASELINE_FILE:
+                continue
+            p = Path(current) / name
+            try:
+                st = p.stat()
+                baseline[p.relative_to(root).as_posix()] = [
+                    st.st_mtime_ns, st.st_size]
+            except OSError:
+                continue
+    try:
+        (root / _BASELINE_FILE).write_text(
+            json.dumps(baseline, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
 
 ExecutorFactory = Callable[[str, str], Dict]  # (workspace, task) -> ExecResult dict
 
@@ -151,6 +177,9 @@ class ReplayRunner:
         if skills_root.is_dir():
             shutil.rmtree(skills_root, ignore_errors=True)
         _surface.mirror_skills(clone / "harness", skills_root)
+        # 基线清单：_collect_artifacts 只报"新增/改动"，避免把克隆里所有
+        # 静态文件都当成产出（对比失真）。
+        _write_baseline(clone)
 
         run_id = make_run_id(label, self.seed)
         t0 = time.perf_counter()

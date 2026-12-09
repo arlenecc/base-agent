@@ -426,7 +426,11 @@ class GuardState:
             value = seed.get(f.name)
             current = getattr(self, f.name)
             if isinstance(current, list):
-                setattr(self, f.name, list(value or []))
+                items = list(value or [])
+                cap = f.metadata.get("cap")
+                if cap:
+                    items = items[-cap:]
+                setattr(self, f.name, items)
             elif isinstance(current, bool):
                 setattr(self, f.name, bool(value))
             elif isinstance(current, int):
@@ -457,6 +461,41 @@ def _install_guard_properties(cls):
 
         setattr(cls, attr, property(getter, setter))
     return cls
+
+
+# ---------------------------------------------------------------------------
+# 工具 schema 预算守卫
+#
+# 全量 15 个工具的 schema 实测 ~5.6k token，已经超过 tools 配额（30k 上下文下
+# 5100），而它属于**每轮常驻前缀**：描述越长，KV 预填越慢、小模型注意力越稀释。
+# 旧实现只在「简单任务」时切 lite 子集，多步任务仍全量常驻，没有总量约束。
+#
+# 超限时按两步降级：
+#   1) 截断每个工具的描述（参数 schema 原样保留——那是正确调用所必需的）；
+#   2) 仍超则按 _SCHEMA_DROP_ORDER 停用「任务编排类」可选工具。
+# 核心工具（file/code/shell/ask_user/update_plan）永不因预算被停用。
+# ---------------------------------------------------------------------------
+_SCHEMA_DESC_MAX = 160
+_SCHEMA_DROP_ORDER = (
+    "delegate_tool", "schedule_tools", "doc_search_tool", "search_tool",
+    "web_scan", "skill_tools", "rag_tools", "long_memory",
+    "update_working_checkpoint", "start_long_term_update",
+)
+
+
+def _schema_tokens(schemas: List[Dict[str, Any]]) -> int:
+    return estimate_tokens(json.dumps(schemas or [], ensure_ascii=False))
+
+
+def _shorten_schema(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """截断工具描述（只改描述，name/parameters 原样）。"""
+    fn = schema.get("function") or {}
+    desc = str(fn.get("description") or "")
+    if len(desc) <= _SCHEMA_DESC_MAX:
+        return schema
+    return {**schema,
+            "function": {**fn,
+                         "description": desc[:_SCHEMA_DESC_MAX].rstrip() + "…"}}
 
 
 # 「模型在向用户追问必要信息」的信号。只在任务未起步时作为放行依据，
@@ -617,9 +656,51 @@ class KernelLoop:
     # 注入的能力：工具 schema
     # ------------------------------------------------------------------
     def set_schemas(self, schemas: List[Dict[str, Any]]) -> None:
-        self._schemas = list(schemas or [])
-        self._schema_tokens = estimate_tokens(json.dumps(self._schemas, ensure_ascii=False)) if self._schemas else 0
+        schemas = list(schemas or [])
+        fitted, tokens = self._fit_schema_budget(schemas)
+        self._schemas = fitted
+        self._schema_tokens = tokens
         self.budget.set_used("tools", self._schema_tokens)
+
+    def _fit_schema_budget(self, schemas: List[Dict[str, Any]]):
+        """把 schema 常驻前缀压进预算（见 _SCHEMA_DESC_MAX / _SCHEMA_DROP_ORDER）。
+
+        返回 ``(schema 列表, token 数)``。未超限时原样返回（零拷贝、零行为变化）。
+        """
+        tokens = _schema_tokens(schemas)
+        cap = int(getattr(self.config, "kernel_max_schema_tokens", 0) or 0)
+        if cap <= 0:
+            cap = max(1, self.budget.quota.tools)
+        if tokens <= cap:
+            return schemas, tokens
+        # 1) 截断描述
+        shrunk = [_shorten_schema(s) for s in schemas]
+        tokens = _schema_tokens(shrunk)
+        if tokens <= cap:
+            self.log(f"[kernel] 工具 schema {tokens} > 预算 {cap}：已截断描述")
+            self._trace("schema_budget", action="shorten",
+                        tokens=tokens, cap=cap)
+            return shrunk, tokens
+        # 2) 按优先级停用可选工具（核心工具不在 _SCHEMA_DROP_ORDER 里）
+        dropped = []
+        kept = shrunk
+        for name in _SCHEMA_DROP_ORDER:
+            if tokens <= cap:
+                break
+            remain = [s for s in kept
+                      if s.get("function", {}).get("name") != name]
+            if len(remain) == len(kept):
+                continue
+            kept, tokens = remain, _schema_tokens(remain)
+            dropped.append(name)
+        if dropped:
+            note = (f"[kernel] 工具 schema 仍超预算 {cap}：已停用 "
+                    f"{', '.join(dropped)}（本段不可调用）")
+            self.log(note)
+            logger.warning(note)
+            self._trace("schema_budget", action="drop", dropped=dropped,
+                        tokens=tokens, cap=cap)
+        return kept, tokens
 
     def invalidate_schemas(self) -> None:
         """工具注册表发生变化（如 MCP 后台连接就绪）时清空缓存。
@@ -630,6 +711,20 @@ class KernelLoop:
         self._schemas = None
         self._lite_schemas = None
         self._schema_tokens = 0
+
+    def _tool_available(self, name: str) -> bool:
+        """当前下发的工具面里是否有 ``name``。
+
+        规划门/反思门都建立在「模型能调用 update_plan」的前提上；子代理或
+        精简注册（only=...）下该工具不存在，门禁若照常触发，模型无法合规，
+        只能把轮次烧在重复纠正里。所有依赖具体工具的门禁都应先问这里。
+        """
+        try:
+            return any(
+                (s.get("function") or {}).get("name") == name
+                for s in self.schemas())
+        except Exception:  # pragma: no cover - schema 获取失败时按「无此工具」
+            return False
 
     def schemas(self) -> List[Dict[str, Any]]:
         # 双模式下发：简单任务（一句话能完成的）只给轻量工具子集。23 个工具
@@ -652,8 +747,7 @@ class KernelLoop:
                 self._lite_schemas = [
                     s for s in self._schemas
                     if s.get("function", {}).get("name") in _LITE_TOOL_NAMES]
-            self.budget.set_used("tools", estimate_tokens(
-                json.dumps(self._lite_schemas, ensure_ascii=False)))
+            self.budget.set_used("tools", _schema_tokens(self._lite_schemas))
             return self._lite_schemas
         if self._schemas is None:
             try:
@@ -934,7 +1028,10 @@ class KernelLoop:
             # 1 步」上，表现为反复发无意义的工具调用。
             if (session.get_plan() is None and not self._did_work
                     and not self._is_simple_input(user_input)
-                    and not self._resume):
+                    and not self._resume
+                    # 工具面里没有 update_plan（子代理 / 精简注册）时不要提醒：
+                    # 模型无法合规，只会把轮次烧在「该建计划」的循环里。
+                    and self._tool_available("update_plan")):
                 # 软提示对本地后端**保留**：它不 rollback、不消耗重定向预算，
                 # 不会造成死循环（硬拦仍有 local 豁免兜底）。去掉它的代价是
                 # 本地模型几乎从不建计划 → 计划面板空白、open_steps 推进机制
@@ -1096,7 +1193,8 @@ class KernelLoop:
                         and not self._did_work
                         and self._plan_finish_nudge < _FINISH_NUDGE_PLAN_MAX
                         and not self._is_local_backend   # ③ 本地后端免强制建计划
-                        and not self._resume):
+                        and not self._resume
+                        and self._tool_available("update_plan")):
                     p = _redirect(_PLAN_FINISH_HINT, rec, resp)
                     if p is not None:                    # ① 预算未耗尽
                         self._plan_finish_nudge += 1
@@ -1351,7 +1449,8 @@ class KernelLoop:
                     and not self._did_work
                     and has_actual and not has_plan_op
                     and not self._is_local_backend   # ③ 本地后端免强制建计划
-                    and not self._resume):
+                    and not self._resume
+                    and self._tool_available("update_plan")):
                 simple = (self._turns_used <= 1
                           and len(user_input or "") <= 60
                           and not _MULTISTEP_HINT.search(user_input or "")
@@ -1566,7 +1665,8 @@ class KernelLoop:
             # 补建提示：已开始执行但 plan 仍空 → 提醒补建计划（兜底）。
             # 防止「首轮误执行」导致全程无 plan 可跟踪；最多提醒 _PLAN_NUDGE_MAX 次。
             if (self._did_work and session.get_plan() is None
-                    and self._plan_nudged < _PLAN_NUDGE_MAX):
+                    and self._plan_nudged < _PLAN_NUDGE_MAX
+                    and self._tool_available("update_plan")):
                 # 补建提示对本地后端**保留**：模型常先动手后想收尾（实测「抓完
                 # 新闻 57 字符直接结束」，计划面板全程空白）。该提示只是往
                 # pending 追加一段文字，不拦不 rollback，无死循环风险；硬拦

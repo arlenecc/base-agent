@@ -17,10 +17,12 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Dict
+import uuid
+from typing import Any, Dict, Optional
 
 from ..config import AgentConfig
 from .base import Tool, ToolRegistry, ToolResult
+from .proc_env import tool_env
 from .risk import is_risky_command
 
 logger = logging.getLogger(__name__)
@@ -116,6 +118,8 @@ class ShellRunTool(Tool):
              readers_drained) = _run_capture(
                 command, cwd=ws, timeout=timeout,
                 should_cancel=self._cancel_checker(),
+                scrub_env=bool(getattr(self.config, "scrub_tool_env", True)),
+                owner=str(getattr(self.registry, "_owner_id", "") or ""),
             )
         except Exception as e:
             return ToolResult(False, error=f"{type(e).__name__}: {e}")
@@ -295,21 +299,24 @@ def _kill_process_group(proc: subprocess.Popen) -> None:
 # 用户在命令执行期间关窗口/杀进程就会留下最多跑 _MAX_TIMEOUT 秒的孤儿。
 # 这里登记一份，进程退出时统一回收。
 _LIVE_PROCS: "set[subprocess.Popen]" = set()
+_PROC_OWNERS: "dict[subprocess.Popen, str]" = {}
 _LIVE_PROCS_LOCK = threading.Lock()
 
 
-def _register_proc(proc: subprocess.Popen) -> None:
+def _register_proc(proc: subprocess.Popen, owner: str = "") -> None:
     with _LIVE_PROCS_LOCK:
         _LIVE_PROCS.add(proc)
+        _PROC_OWNERS[proc] = owner
 
 
 def _unregister_proc(proc: subprocess.Popen) -> None:
     with _LIVE_PROCS_LOCK:
         _LIVE_PROCS.discard(proc)
+        _PROC_OWNERS.pop(proc, None)
 
 
-def kill_all_running_procs() -> int:
-    """回收所有仍在跑的 shell_run 子进程（进程退出 / shutdown 时调用）。
+def kill_all_running_procs(owner: Optional[str] = None) -> int:
+    """回收仍在跑的 shell_run 子进程；owner 非空时只回收本 registry 的进程。
 
     收敛多轮 + 逐个 discard：旧实现 ``list()`` 快照后立刻 ``clear()``，
     快照与 clear 之间新登记的进程会被静默丢弃（永不回收 → 孤儿）。
@@ -319,7 +326,8 @@ def kill_all_running_procs() -> int:
     killed = 0
     for _ in range(3):
         with _LIVE_PROCS_LOCK:
-            procs = list(_LIVE_PROCS)
+            procs = [p for p in _LIVE_PROCS
+                     if owner is None or _PROC_OWNERS.get(p) == owner]
         if not procs:
             break
         for proc in procs:
@@ -338,7 +346,8 @@ atexit.register(kill_all_running_procs)
 
 
 def _run_capture(command: str, cwd: str, timeout: float,
-                 should_cancel=None):
+                 should_cancel=None, scrub_env: bool = True,
+                 owner: str = ""):
     """Run ``command`` in its own process group, capturing bounded output.
 
     Returns ``(returncode, stdout, stderr, timed_out, cancelled, readers_drained)``.  On timeout
@@ -355,6 +364,8 @@ def _run_capture(command: str, cwd: str, timeout: float,
         command,
         shell=True,
         cwd=cwd,
+        # 子进程默认不继承密钥类环境变量（防提示注入后 env 外泄）。
+        env=tool_env() if scrub_env else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         # errors="replace"：二进制/非 UTF-8 输出（如 head -c100 /dev/urandom）
@@ -365,7 +376,7 @@ def _run_capture(command: str, cwd: str, timeout: float,
         bufsize=1,
         start_new_session=True,
     )
-    _register_proc(proc)
+    _register_proc(proc, owner)
 
     out = _Collector()
     err = _Collector()

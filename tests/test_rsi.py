@@ -97,6 +97,17 @@ def test_ensure_harness_dir_creates_layout(ws):
     assert (ws / "harness" / "improve").is_dir()
 
 
+def test_rsi_recording_callbacks_propagate_cancel_and_deadline():
+    """回放/编辑会话必须能看到用户取消与截止时间，不能恒 False。"""
+    import time as _time
+
+    from agent.rsi.agent_adapter import _RecordingCallbacks
+
+    assert _RecordingCallbacks(cancel_checker=lambda: True).is_cancelled()
+    assert _RecordingCallbacks(deadline=_time.monotonic() - 1).is_cancelled()
+    assert not _RecordingCallbacks().is_cancelled()
+
+
 def test_replay_config_disables_recursive_rsi_and_background_hooks():
     """回放派生的配置必须只跑任务本身，不能在克隆里递归触发 RSI。"""
     from types import SimpleNamespace
@@ -581,6 +592,143 @@ def test_rsi_writes_effect_record(tmp_path):
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["task_id"] == outcome.task_id
     assert "tokens" in data and "wall_s" in data
+    assert "evaluation" in data and "score_delta" in data["evaluation"]
+
+
+def test_rules_hard_actions_are_parsed_and_matched():
+    """rules.json 的 deny/require_confirm/rewrite 必须能被 dispatcher 消费。"""
+    import json as _json
+
+    from agent.rsi.rules import parse_rules
+
+    rules = parse_rules(_json.dumps({"rules": [{
+        "when": {"tool": "shell_run", "command_re": "rm\\s+-rf"},
+        "then": {"append_hint": "禁止删除", "action": "deny"},
+    }, {
+        "when": {"tool": "file_tools", "command_re": "patch"},
+        "then": {"append_hint": "需确认", "action": "require_confirm"},
+    }]}))
+    denied = rules.decide("shell_run", "rm -rf /tmp/x")
+    assert denied and denied[0].action == "deny"
+    confirmed = rules.decide("file_tools", "patch a")
+    assert confirmed and confirmed[0].action == "require_confirm"
+
+
+def test_library_validates_evidence_recalls_and_dedups(tmp_path):
+    """经验库需回查锚点、按 cue/lesson 召回并去重近重复经验。"""
+    from agent.rsi.library import Library
+
+    lib = Library(tmp_path / "library", "demo")
+    exp = {"cue": "长报告任务", "lesson": "先清单再动笔",
+           "evidence": "roll:c1 T1/tool1"}
+    p = lib.add("t1", {"guardrails.md": "x"}, experience=exp,
+                evidence_text="roll:c1 tool1")
+    assert p is not None
+    assert lib.add("t2", {"guardrails.md": "x"}, experience=exp,
+                   evidence_text="roll:c1 tool1") == p
+    assert lib.recall("长报告 清单")
+    assert lib.add("t3", {"guardrails.md": "x"}, experience=exp,
+                   evidence_text="nothing-here") is None
+
+
+def test_harness_directive_can_replace_builtin_base(tmp_path, config,
+                                                     recording_callbacks):
+    """harness/systemprompt.md 可用指令替换（而非只追加）内置系统提示。"""
+    from types import SimpleNamespace
+
+    from agent.agent import Agent, SYSTEM_PROMPT_BASE
+
+    harness = tmp_path / "harness"
+    harness.mkdir()
+    (harness / "systemprompt.md").write_text(
+        "# HARNESS REPLACE: base\nCUSTOM_HARNESS_BASE", encoding="utf-8")
+    config.workspace = str(tmp_path)
+    llm = SimpleNamespace(chat_stream=lambda *a, **k: iter([]))
+    agent = Agent(llm=llm, config=config, callbacks=recording_callbacks)
+    prompt = agent._system_prompt()
+    assert "CUSTOM_HARNESS_BASE" in prompt
+    assert SYSTEM_PROMPT_BASE[:60] not in prompt
+    agent.close()
+
+
+def test_adoption_gate_keeps_base_on_regression(ws):
+    """候选回放变差时必须 KEEP_BASE，不能把退化当成改进采纳。"""
+    from agent.rsi.replay import ReplayRunner
+    from agent.rsi.runner import run_contrastive_step
+
+    def _executor(workspace: str, task_text: str) -> dict:
+        guard = (Path(workspace) / "harness" / "guardrails.md")
+        good = guard.is_file() and "GOOD" in guard.read_text(encoding="utf-8")
+        return {"ok": True, "delivered": good, "answer": "ok" if good else "",
+                "artifacts": [], "trajectory": "", "tokens": 1,
+                "wall_s": 0.01, "error": "" if good else "missing GOOD"}
+
+    replay = ReplayRunner(_executor, str(ws), str(_workdir(ws)))
+    result = run_contrastive_step(
+        task_id="gate", task_text="do it",
+        base_tree={"guardrails.md": "GOOD"}, replay=replay,
+        editor=make_fake_editor({"guardrails.md": "BAD"},
+                               "<notes>edit</notes>"),
+        selector=None, work_dir=_workdir(ws))
+    assert result.kept_base
+    assert result.evaluation["regressed"] is True
+    assert result.evaluation["score_delta"] < 0
+
+
+def test_p4_select_override_is_actually_applied(ws, monkeypatch):
+    """improve/select.md 必须进入最终选择会话，不能静默失效。"""
+    from agent.rsi import runner as runner_mod
+    from agent.rsi.replay import ReplayRunner
+    from agent.rsi.selection import Selection
+
+    captured = {}
+
+    def _fake_select(task_id, k, candidates, **kw):
+        captured["mission"] = kw["select_mission_fn"]()
+        return Selection(task_id=task_id, k=k, ok=True,
+                         chosen_label="c1", n_candidates=1)
+
+    monkeypatch.setattr(runner_mod, "select_final", _fake_select)
+    replay = ReplayRunner(make_fake_executor(), str(ws), str(_workdir(ws)))
+    runner_mod.run_contrastive_step(
+        task_id="t-select", task_text="do it",
+        base_tree={"guardrails.md": "base"},
+        replay=replay,
+        editor=make_fake_editor({"guardrails.md": "cand"},
+                               "<notes>edit</notes>"),
+        selector=None, work_dir=_workdir(ws),
+        overrides={"select": "SELECT_OVERRIDE_MARK"})
+    assert "SELECT_OVERRIDE_MARK" in captured["mission"]
+
+
+def test_holdout_pairs_are_recorded_in_evaluation(ws):
+    """holdout 任务必须成对回放并进入 evaluation，供事后复盘。"""
+    from agent.rsi.replay import ReplayRunner
+    from agent.rsi.runner import run_contrastive_step
+
+    replay = ReplayRunner(make_fake_executor(), str(ws), str(_workdir(ws)))
+    result = run_contrastive_step(
+        task_id="holdout", task_text="do it",
+        base_tree={"guardrails.md": "base"}, replay=replay,
+        editor=make_fake_editor({"guardrails.md": "cand"},
+                               "<notes>edit</notes>"),
+        selector=None, work_dir=_workdir(ws),
+        holdout_tasks=["holdout task"])
+    assert len(result.evaluation["holdout"]) == 1
+    assert result.evaluation["holdout"][0]["task"] == "holdout task"
+
+
+def test_effect_record_uses_same_domain_as_library(tmp_path):
+    """效果记录必须和经验库落在同一领域目录，否则反思回查断裂。"""
+    from agent.rsi.library import task_slug
+
+    mgr = RSIManager(str(tmp_path), executor=make_fake_executor(),
+                     editor=make_fake_editor({}, "<notes>KEEP_BASE</notes>"),
+                     mode="on", k=1, domain_of=lambda _t: "custom-domain")
+    outcome = mgr.improve("domain task", adopt=True)
+    record = (tmp_path / "library" / "custom-domain" / "harnesses"
+              / task_slug(outcome.task_id) / "improvement_record.json")
+    assert record.is_file()
 
 
 def test_harness_cache_invalidates_on_inplace_file_write(tmp_path):
@@ -608,6 +756,9 @@ def test_daily_budget(tmp_path):
         json.dumps({"day": "1999-01-01", "count": 5}), encoding="utf-8")
     db2 = DailyBudget(str(tmp_path / ".rsi_state.json"))
     assert db2.allow(2)
+    # 每任务去重跨实例持久化
+    db2.mark_task("task-key")
+    assert DailyBudget(str(tmp_path / ".rsi_state.json")).task_done("task-key")
 
 
 # ---------------------------------------------------------------------------
@@ -770,3 +921,71 @@ def test_editor_session_tokens_flow_into_ledger(tmp_path):
     session_tokens = [e.tokens for e in result.ledger.entries
                       if e.kind == "session"]
     assert session_tokens and all(t == 42 for t in session_tokens)
+
+
+# ---------------------------------------------------------------------------
+# harness 变更历史 / 回滚入口
+# ---------------------------------------------------------------------------
+
+def test_harness_history_and_git_rollback(tmp_path):
+    """apply 的两种回退点（git 提交 / .bak）都必须能查询并回滚。"""
+    import shutil
+    import subprocess
+
+    if not shutil.which("git"):
+        pytest.skip("git unavailable")
+
+    from agent.rsi.rsi_manager import (
+        _git_commit, harness_history, rollback_harness,
+    )
+
+    root = tmp_path / "harness"
+    root.mkdir()
+    (root / "systemprompt.md").write_text("v1", encoding="utf-8")
+    _git_commit(root, "rsi: adopt harness for task-a")
+
+    (root / "systemprompt.md").write_text("v2", encoding="utf-8")
+    _git_commit(root, "rsi: adopt harness for task-b")
+
+    items = harness_history(root)
+    assert len(items) == 2
+    assert items[0]["kind"] == "git"
+    assert "task-b" in items[0]["message"]
+
+    msg = rollback_harness(root, tmp_path, target="")
+    assert "回滚" in msg
+    assert (root / "systemprompt.md").read_text(encoding="utf-8") == "v1"
+    # 回滚本身也留一条提交（历史是追加，不是改写）
+    assert "rollback" in harness_history(root)[0]["message"]
+
+
+def test_harness_backup_listing_and_rollback(tmp_path):
+    """没有 git 时退回 .bak-* 备份列表，并能按备份名回滚。"""
+    import os
+
+    from agent.rsi.rsi_manager import harness_history, rollback_harness
+
+    root = tmp_path / "harness"
+    root.mkdir()
+    (root / "guardrails.md").write_text("new", encoding="utf-8")
+    backup = tmp_path / "harness.bak-123"
+    backup.mkdir()
+    (backup / "guardrails.md").write_text("old", encoding="utf-8")
+    os.utime(backup, (1, 1))
+
+    items = harness_history(root)
+    assert items and items[0]["kind"] == "backup"
+    assert items[0]["ref"] == "harness.bak-123"
+
+    msg = rollback_harness(root, tmp_path, target="harness.bak-123")
+    assert "备份" in msg
+    assert (root / "guardrails.md").read_text(encoding="utf-8") == "old"
+
+
+def test_harness_rollback_rejects_unknown_target(tmp_path):
+    from agent.rsi.rsi_manager import rollback_harness
+
+    root = tmp_path / "harness"
+    root.mkdir()
+    with pytest.raises(RuntimeError):
+        rollback_harness(root, tmp_path, target="deadbeef")

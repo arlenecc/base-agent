@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
     QSplitter, QLabel, QLineEdit, QPushButton, QComboBox, QTextEdit,
     QMessageBox, QInputDialog, QPlainTextEdit, QProgressBar,
     QStatusBar, QFileDialog, QDialog, QGroupBox, QCheckBox, QScrollArea,
+    QSpinBox,
 )
 
 from ..agent import Agent, AgentCallbacks
@@ -831,6 +832,59 @@ class FetchModelsWorker(QThread):
                     pass
 
 
+class RsiImproveWorker(QThread):
+    """后台执行显式 RSI 改进（可能数分钟），不阻塞 UI 事件循环。"""
+
+    rsi_done = pyqtSignal(str)
+
+    def __init__(self, agent, task: str):
+        super().__init__()
+        self._agent = agent
+        self._task = task
+
+    def run(self) -> None:  # type: ignore[override]
+        try:
+            msg = self._agent.rsi_improve(self._task)
+        except Exception as e:
+            msg = f"RSI 改进失败: {type(e).__name__}: {e}"
+        self.rsi_done.emit(msg or "RSI 改进已完成")
+
+
+class HarnessHistoryWorker(QThread):
+    """后台读 harness git 历史，避免 UI 线程被 git log 卡住。"""
+
+    history_done = pyqtSignal(object)
+    history_failed = pyqtSignal(str)
+
+    def __init__(self, agent):
+        super().__init__()
+        self._agent = agent
+
+    def run(self) -> None:  # type: ignore[override]
+        try:
+            self.history_done.emit(self._agent.harness_history(limit=20))
+        except Exception as e:
+            self.history_failed.emit(f"{type(e).__name__}: {e}")
+
+
+class HarnessRollbackWorker(QThread):
+    """后台执行 harness 回滚（git reset 可能耗时）。"""
+
+    rollback_done = pyqtSignal(str)
+
+    def __init__(self, agent, target: str = ""):
+        super().__init__()
+        self._agent = agent
+        self._target = target
+
+    def run(self) -> None:  # type: ignore[override]
+        try:
+            msg = self._agent.harness_rollback(self._target)
+        except Exception as e:
+            msg = f"回滚失败: {type(e).__name__}: {e}"
+        self.rollback_done.emit(msg)
+
+
 class VectorDedupWorker(QThread):
     """后台执行向量库去重：清理内容完全相同的重复向量。
 
@@ -1514,6 +1568,11 @@ class ConfigDialog(_HostedPanelDialog):
         if parent is not None and hasattr(parent, "_on_apply_config"):
             apply_btn.clicked.connect(parent._on_apply_config)
         btn_row.addWidget(apply_btn)
+        restore_btn = QPushButton("恢复上次配置")
+        restore_btn.setToolTip("从最近一次自动备份恢复 config.json")
+        if parent is not None and hasattr(parent, "_on_restore_config"):
+            restore_btn.clicked.connect(parent._on_restore_config)
+        btn_row.addWidget(restore_btn)
         close_btn = QPushButton("关闭")
         close_btn.setFixedWidth(96)
         close_btn.clicked.connect(self.close)
@@ -2826,6 +2885,28 @@ class MainWindow(QMainWindow):
             "关闭（默认）：不初始化 RSI，零开销。\n"
             "点「应用配置」后生效。")
         rsi_row.addWidget(self.rsi_enable_chk)
+        self.rsi_k_spin = QSpinBox()
+        self.rsi_k_spin.setRange(1, 3)
+        self.rsi_k_spin.setValue(int(getattr(self.config, "rsi_k", 1) or 1))
+        self.rsi_k_spin.setToolTip("任务级递归 k：1=单对比步；2/3=多路递归（更贵）")
+        rsi_row.addWidget(QLabel("递归 k"))
+        rsi_row.addWidget(self.rsi_k_spin)
+        # 显式改进入口：manual/on 模式不能只有 API 调用，用户必须能从 UI
+        # 对“当前任务”发起一次完整双层递归（后台线程，避免冻结界面）。
+        self.rsi_improve_btn = QPushButton("立即优化当前任务")
+        self.rsi_improve_btn.setToolTip(
+            "以最近一条用户任务为输入，立即跑一轮 RSI 自我改进；\n"
+            "耗时可能数分钟，结果会写回 harness/ 并进入变更历史。")
+        self.rsi_improve_btn.clicked.connect(self._on_rsi_improve)
+        rsi_row.addWidget(self.rsi_improve_btn)
+        # 变更历史 / 回滚入口：采纳写回后用户必须能回答「改了什么、为什么、
+        # 怎么回退」。历史来自 harness 目录的 git 提交（无 git 时退回 .bak）。
+        self.harness_hist_btn = QPushButton("变更历史/回滚")
+        self.harness_hist_btn.setToolTip(
+            "查看 harness 的采纳记录（提交说明 / 备份），并可一键回滚到上一个版本。\n"
+            "回滚只影响 harness/ 目录（提示词、规则、技能），不影响对话历史。")
+        self.harness_hist_btn.clicked.connect(self._show_harness_history)
+        rsi_row.addWidget(self.harness_hist_btn)
         rsi_row.addStretch(1)
         adv_lay.addLayout(rsi_row)
 
@@ -3502,6 +3583,8 @@ class MainWindow(QMainWindow):
         由 AgentWorker.run() 的 warmup_done 信号统一给出，避免两个时机互相
         覆盖、也避免用户据此在预热完成前发消息。
         """
+        self._trace_ui("stage", stage="model_load", key=str(key),
+                       success=bool(success))
         if success:
             self._mark_model_loaded(key)
             if key != "main":
@@ -3556,7 +3639,10 @@ class MainWindow(QMainWindow):
         if worker is not None and worker is not self._worker:
             logger.info("忽略已被替换的旧 worker 的预热收尾信号")
             self._trace_ui("warmup_done", accepted=False, stale=True)
+            self._trace_ui("stage", stage="warmup", accepted=False, stale=True)
             return
+        self._trace_ui("stage", stage="warmup", accepted=True,
+                       worker=id(worker) if worker is not None else 0)
         self._trace_ui("warmup_done", accepted=True,
                        worker=id(worker) if worker is not None else 0)
         self._set_warming(False)
@@ -3825,6 +3911,9 @@ class MainWindow(QMainWindow):
         llay.setSpacing(4)
 
         # 对话控制按钮（原配置区里的两个对话动作，随对话栏走）
+        self.restore_btn = QPushButton("恢复会话")
+        self.restore_btn.setToolTip("从最近一次成功回合的快照恢复计划/工作记忆/最近原文")
+        self.restore_btn.clicked.connect(self._on_restore_session)
         self.clear_btn = QPushButton("清空对话")
         self.stop_btn = QPushButton("终止对话")
         self.stop_btn.setEnabled(False)
@@ -3839,6 +3928,10 @@ class MainWindow(QMainWindow):
         self.log_btn.setFixedWidth(96)
         self.log_btn.setStyleSheet("font-weight:600;")
         self.log_btn.setToolTip("打开日志窗口：运行日志 / RAG 同步 / 工具调用记录")
+        self.trace_btn = QPushButton("Trace")
+        self.trace_btn.setFixedWidth(70)
+        self.trace_btn.setToolTip("查看结构化 trace（运行/工具/harness 采纳/阶段指标）")
+        self.trace_btn.clicked.connect(self._show_trace)
 
         # 知识同步快捷按钮：不必进设置窗口即可直接同步（与设置区「同步知识」同流程）。
         self.kb_sync_btn = QPushButton("知识同步")
@@ -3860,12 +3953,14 @@ class MainWindow(QMainWindow):
         chat_header.setSpacing(8)
         chat_header.addWidget(QLabel("对话"))
         chat_header.addStretch(1)
+        chat_header.addWidget(self.restore_btn)
         chat_header.addWidget(self.clear_btn)
         chat_header.addWidget(self.stop_btn)
         chat_header.addSpacing(12)
         chat_header.addWidget(self.config_btn)
         chat_header.addWidget(self.kb_sync_btn)
         chat_header.addWidget(self.log_btn)
+        chat_header.addWidget(self.trace_btn)
         llay.addLayout(chat_header)
 
         # chat view —— 思考/日志移走后，左栏整块都是对话区
@@ -4058,6 +4153,97 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # config <-> widgets
     # ------------------------------------------------------------------
+    def _on_rsi_improve(self) -> None:
+        """显式触发一轮 RSI；后台执行，按钮在收尾信号中解锁。"""
+        agent = getattr(self, "_agent", None)
+        if agent is None:
+            QMessageBox.information(self, "RSI", "Agent 尚未初始化。")
+            return
+        worker = getattr(self, "_rsi_worker", None)
+        if worker is not None and worker.isRunning():
+            QMessageBox.information(self, "RSI", "已有一轮改进正在运行。")
+            return
+        task = str(getattr(self, "_last_user_text", "") or "").strip()
+        if not task:
+            QMessageBox.information(self, "RSI", "还没有可优化的当前任务，请先发送一条任务。")
+            return
+        self.rsi_improve_btn.setEnabled(False)
+        self.status_label.setText("RSI 改进中…（请稍候）")
+        worker = RsiImproveWorker(agent, task)
+        worker.rsi_done.connect(self._on_rsi_improve_done)
+        self._rsi_worker = worker
+        worker.start()
+
+    def _on_rsi_improve_done(self, msg: str) -> None:
+        self.rsi_improve_btn.setEnabled(True)
+        self.status_label.setText("RSI 改进完成")
+        self._append_log(f"[rsi] {msg}")
+        QMessageBox.information(self, "RSI 改进", msg)
+
+    def _show_harness_history(self) -> None:
+        """后台读取 harness 历史；读取完成后再询问是否回滚。"""
+        agent = getattr(self, "_agent", None)
+        if agent is None:
+            QMessageBox.information(self, "harness 变更历史", "Agent 尚未初始化。")
+            return
+        self.harness_hist_btn.setEnabled(False)
+        self.status_label.setText("读取 harness 历史…")
+        worker = HarnessHistoryWorker(agent)
+        worker.history_done.connect(self._on_harness_history)
+        worker.history_failed.connect(self._on_harness_history_failed)
+        self._harness_history_worker = worker
+        worker.start()
+
+    def _on_harness_history_failed(self, msg: str) -> None:
+        self.harness_hist_btn.setEnabled(True)
+        QMessageBox.warning(self, "harness 变更历史", f"读取失败: {msg}")
+
+    def _on_harness_history(self, items: list) -> None:
+        self.harness_hist_btn.setEnabled(True)
+        if not items:
+            QMessageBox.information(
+                self, "harness 变更历史",
+                "暂无变更记录。RSI 采纳后这里会显示每次改动与备份。")
+            return
+        lines = []
+        for i, item in enumerate(items, 1):
+            ref = str(item.get("ref", ""))
+            if item.get("kind") == "git":
+                ref = ref[:12]
+            lines.append(f"{i}. [{item.get('date', '')}] {ref}\n"
+                         f"   {item.get('message', '')}")
+        detail = "\n".join(lines)
+        try:
+            agent = getattr(self, "_agent", None)
+            diff = (agent.harness_diff(str(items[0].get("ref", "")))
+                    if agent is not None else "")
+            if diff.strip():
+                detail += "\n\n最近一次变更 diff（前 1200 字）：\n" + diff[:1200]
+        except Exception:
+            pass
+        answer = QMessageBox.question(
+            self, "harness 变更历史",
+            f"最近 {len(items)} 次变更：\n\n{detail}\n\n"
+            "是否回滚到上一个版本？（仅影响 harness/ 目录）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        agent = getattr(self, "_agent", None)
+        if agent is None:
+            return
+        self.harness_hist_btn.setEnabled(False)
+        self.status_label.setText("回滚 harness…")
+        worker = HarnessRollbackWorker(agent, "")
+        worker.rollback_done.connect(self._on_harness_rollback_done)
+        self._harness_rollback_worker = worker
+        worker.start()
+
+    def _on_harness_rollback_done(self, msg: str) -> None:
+        self.harness_hist_btn.setEnabled(True)
+        self.status_label.setText("harness 已回滚")
+        self._append_log(f"[rsi] {msg}")
+        QMessageBox.information(self, "harness 回滚", msg)
+
     def _apply_config_to_widgets(self) -> None:
         self.base_url_edit.setText(self.config.base_url)
         self.api_key_edit.setText(self.config.api_key)
@@ -4195,6 +4381,8 @@ class MainWindow(QMainWindow):
         self.rsi_enable_chk.setChecked(
             str(getattr(self.config, "rsi_mode", "off") or "off").strip().lower()
             != "off")
+        self.rsi_k_spin.setValue(max(1, min(3,
+            int(getattr(self.config, "rsi_k", 1) or 1))))
         self._sync_rag_mode_controls()
         # 检索阅读模式（ColBERT）：是否启用由检索模式决定，无独立开关。
         self.reading_quant_combo.setCurrentText(
@@ -4586,6 +4774,12 @@ class MainWindow(QMainWindow):
             self.config = previous
             self._config_before_gather = None
             raise
+        # 多数调用点紧跟 _save_config_or_warn()（同步消费该快照）；少数
+        # 只收集不保存的路径不能把旧快照留到下一次保存，否则会回滚到过期值。
+        QTimer.singleShot(0, self._clear_config_before_gather)
+
+    def _clear_config_before_gather(self) -> None:
+        self._config_before_gather = None
 
     def _gather_config_from_widgets_impl(self) -> None:
         # 分区行最先收集：会回写 knowledge_base 镜像（= 默认分区源目录），
@@ -4762,6 +4956,7 @@ class MainWindow(QMainWindow):
                 _rsi_prev if _rsi_prev in ("auto", "on") else "auto")
         else:
             self.config.rsi_mode = "off"
+        self.config.rsi_k = int(self.rsi_k_spin.value())
         self.config.rag_embed_background = self.embed_bg_chk.isChecked()
         self.config.rag_reading_quant_bits = (
             2 if "2" in self.reading_quant_combo.currentText() else 4)
@@ -5012,6 +5207,27 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "保存失败", f"{type(e).__name__}: {e}")
             return False
 
+    def _show_trace(self) -> None:
+        """只读查看当天 trace 尾部（审计入口，不修改任何内容）。"""
+        from datetime import datetime
+        from pathlib import Path
+
+        path = Path(self.config.workspace) / "logs" / (
+            f"trace-{datetime.now().strftime('%Y-%m-%d')}.jsonl")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("结构化 Trace")
+        dlg.resize(900, 600)
+        layout = QVBoxLayout(dlg)
+        view = QPlainTextEdit(dlg)
+        view.setReadOnly(True)
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-500:]
+            view.setPlainText("\n".join(lines) or "(今日暂无 trace 事件)")
+        except OSError:
+            view.setPlainText("(今日暂无 trace 文件)")
+        layout.addWidget(view)
+        dlg.exec()
+
     def _trace_ui(self, event: str, **fields) -> None:
         """UI 生命周期事件进同一条 trace 流（旁路，绝不影响 UI）。"""
         try:
@@ -5022,6 +5238,28 @@ class MainWindow(QMainWindow):
             ).emit(event, **fields)
         except Exception:
             pass
+
+    def _on_restore_config(self) -> None:
+        """从最近一次配置备份恢复磁盘文件并重载 UI。"""
+        from agent.config import AgentConfig
+
+        backups = AgentConfig.list_config_backups(self.CONFIG_PATH)
+        if not backups:
+            QMessageBox.information(self, "恢复配置", "没有可用的配置备份。")
+            return
+        answer = QMessageBox.question(
+            self, "恢复配置",
+            f"恢复最近一次配置备份？\n{backups[-1]}\n\n当前磁盘配置会被覆盖。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        if not AgentConfig.restore_config_backup(self.CONFIG_PATH, backups[-1]):
+            QMessageBox.warning(self, "恢复配置", "恢复失败，原文件未改动。")
+            return
+        restored = AgentConfig.load(self.CONFIG_PATH)
+        self.config = restored
+        self._apply_config_to_widgets()
+        QMessageBox.information(self, "恢复配置", "配置备份已恢复并重载到界面。")
 
     def _on_apply_config(self) -> None:
         # Guard: if the agent is currently running, rebuilding would shut down
@@ -6702,6 +6940,34 @@ class MainWindow(QMainWindow):
             return  # 用户正在上翻，不打断
         sb.setValue(sb.maximum())
 
+    def _on_restore_session(self) -> None:
+        if self._busy:
+            self.status_label.setText("正在运行中…（等待当前回合结束）")
+            return
+        agent = getattr(self, "_agent", None)
+        if agent is None:
+            QMessageBox.information(self, "恢复会话", "Agent 尚未初始化。")
+            return
+        if not agent.restore_session_snapshot():
+            QMessageBox.information(self, "恢复会话", "没有可恢复的会话快照。")
+            return
+        self.chat_view.clear()
+        self.think_view.clear()
+        self.plan_view.clear()
+        # 恢复后重建可见气泡，否则用户看到空白会误判恢复失败。
+        for turn in getattr(agent.session, "turns", []):
+            self._append_user(getattr(turn, "prompt", "") or "")
+            answer = getattr(turn, "assistant_text", "") or ""
+            if answer:
+                self._append_chat(
+                    f'<p><b class="a">助手</b>: {self._escape(answer)}</p>')
+        try:
+            self._update_context_usage()
+        except Exception:
+            pass
+        self._append_log("[session] 已从快照恢复计划/工作记忆/最近原文")
+        QMessageBox.information(self, "恢复会话", "会话快照已恢复。")
+
     def _on_clear_chat(self) -> None:
         if self._busy:
             self.status_label.setText("正在运行中…（等待当前回合结束）")
@@ -6820,6 +7086,33 @@ class MainWindow(QMainWindow):
                     self._fetch_worker.terminate()
                     self._fetch_worker.wait(1000)
             self._fetch_worker = None
+        # --- RsiImproveWorker: 显式改进可能跑数分钟，关窗时等一小会儿。
+        if getattr(self, "_rsi_worker", None) is not None:
+            try:
+                self._rsi_worker.rsi_done.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            if self._is_worker_running(self._rsi_worker):
+                self._rsi_worker.wait(2000)
+                if self._is_worker_running(self._rsi_worker):
+                    self._rsi_worker.terminate()
+                    self._rsi_worker.wait(1000)
+            self._rsi_worker = None
+        # --- harness 历史/回滚 worker：关窗前等一小会儿。
+        for attr in ("_harness_history_worker", "_harness_rollback_worker"):
+            worker = getattr(self, attr, None)
+            if worker is None:
+                continue
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+            if self._is_worker_running(worker):
+                worker.wait(2000)
+                if self._is_worker_running(worker):
+                    worker.terminate()
+                    worker.wait(1000)
+            setattr(self, attr, None)
         # --- SyncKnowledgeWorker: cooperative cancel (finishes current file).
         if self._sync_worker is not None:
             try:

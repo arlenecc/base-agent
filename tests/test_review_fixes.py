@@ -293,6 +293,27 @@ def test_config_coerce_str_field_rejects_non_string():
     assert AgentConfig._coerce("workspace", 123) is None
 
 
+def test_config_save_creates_restorable_backup(tmp_path):
+    cfg_path = tmp_path / "config.json"
+    AgentConfig().save(str(cfg_path))
+    first = cfg_path.read_text(encoding="utf-8")
+    cfg2 = AgentConfig(); cfg2.model = "changed"
+    cfg2.save(str(cfg_path))
+    backups = AgentConfig.list_config_backups(str(cfg_path))
+    assert backups
+    assert AgentConfig.restore_config_backup(str(cfg_path), backups[0])
+    assert cfg_path.read_text(encoding="utf-8") == first
+
+
+def test_config_save_preserves_existing_file_mode(tmp_path):
+    """原子写不能把共享 config.json 的权限从 0644 改成 0600。"""
+    path = tmp_path / "cfg.json"
+    path.write_text("{}", encoding="utf-8")
+    os.chmod(path, 0o644)
+    AgentConfig().save(str(path))
+    assert os.stat(path).st_mode & 0o777 == 0o644
+
+
 def test_config_save_roundtrip_and_no_tmp_left(tmp_path):
     cfg = AgentConfig()
     cfg.model = "m1"

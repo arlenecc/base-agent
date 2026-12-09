@@ -525,6 +525,7 @@ def test_registry_retry_backoff_is_cancellable(config):
         parameters = {"type": "object", "properties": {}}
         retry_on = "temporary"
         max_retries = 3
+        idempotent = True
 
         def run(self):
             calls.append(1)
@@ -539,6 +540,62 @@ def test_registry_retry_backoff_is_cancellable(config):
         reset_tool_execution_context(tokens)
     assert len(calls) == 1
     assert res.cancelled is True
+
+
+def test_failpoint_injection_returns_visible_error(config, monkeypatch):
+    """CI 可通过 failpoint 注入工具失败，验证降级路径而不改业务代码。"""
+    from agent.tools import base as base_mod
+
+    monkeypatch.setitem(base_mod._FAILPOINTS, "file_read:before",
+                        {"error": "injected", "rate": 1.0})
+    reg = ToolRegistry(config=config, callbacks=None)
+    res = reg.execute("file_read", {"path": "x"})
+    assert not res.success and "failpoint" in res.error
+
+
+def test_tool_declares_timeout_and_idempotency(config):
+    """工具声明的 timeout_s 生效；非幂等工具不自动重试。"""
+    import time
+
+    from agent.tools.base import Tool, ToolResult
+
+    class SlowTool(Tool):
+        name = "slow_declared"
+        description = ""
+        parameters = {"type": "object", "properties": {}}
+        timeout_s = 0.01
+        retry_on = "timeout"
+        max_retries = 2
+        idempotent = False
+
+        def run(self):
+            time.sleep(0.2)
+            return ToolResult(True, output="late")
+
+    reg = ToolRegistry(config=config, callbacks=None)
+    reg._tools["slow_declared"] = SlowTool()
+    res = reg.execute("slow_declared", {})
+    assert not res.success and "timeout" in res.error
+
+
+def test_mcp_tool_renamed_registration_keeps_remote_name():
+    """重名工具加前缀后仍要用 server 原名调用，否则第二个工具必然失效。"""
+    from agent.tools.mcp_tool import MCPTool
+
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        def call_tool(self, name, args):
+            self.calls.append((name, args))
+            return "ok"
+
+    client = _Client()
+    tool = MCPTool(client, {"name": "search", "description": "",
+                            "inputSchema": {"properties": {"q": {}}}})
+    tool.name = "server1_search"  # 注册表改名
+    res = tool.run(q="x")
+    assert res.success and client.calls == [("search", {"q": "x"})]
 
 
 def test_builtin_tools_declare_parallel_safe(config):
@@ -590,6 +647,7 @@ def test_registry_retries_only_matching_tool_errors(config, monkeypatch):
         parameters = {"type": "object", "properties": {}}
         retry_on = r"temporary"
         max_retries = 1
+        idempotent = True
 
         def __init__(self, mode):
             self.mode = mode
@@ -1126,3 +1184,27 @@ def test_skill_search_normalizes_bad_top_k(config):
         res = reg.execute("skill_tools", {"op": "search", "top_k": bad})
         assert res.success, f"top_k={bad!r} 应被归一化，而不是失败"
     reg.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# delegate 子任务工作区清理
+# ---------------------------------------------------------------------------
+
+def test_prune_delegate_dirs_keeps_recent(tmp_path):
+    """<workspace>/.delegate 只保留最近 N 个子任务目录，其余删除。"""
+    from agent.tools.delegate_tool import prune_delegate_dirs
+
+    root = tmp_path / ".delegate"
+    for i in range(5):
+        d = root / f"task-{i}"
+        d.mkdir(parents=True)
+        (d / "out.txt").write_text(str(i))
+        os.utime(d, (1000 + i, 1000 + i))   # mtime 递增
+
+    removed = prune_delegate_dirs(str(tmp_path), keep=2)
+    assert removed == 3
+    left = sorted(p.name for p in root.iterdir())
+    assert left == ["task-3", "task-4"]
+
+    # 目录不存在时零开销、不抛异常
+    assert prune_delegate_dirs(str(tmp_path / "nope")) == 0

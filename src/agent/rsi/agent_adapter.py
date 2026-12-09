@@ -11,9 +11,11 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from ..tools.base import ToolResult  # noqa: F401  (re-export for callers)
 
@@ -25,7 +27,10 @@ class _RecordingCallbacks:
     签名 / 耗时 / 累计 token。回放对比读它，不再靠文本行前缀猜测。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_checker: Optional[Callable[[], bool]] = None,
+                 deadline: float = 0.0) -> None:
+        self._cancel_checker = cancel_checker
+        self._deadline = float(deadline or 0.0)
         self.tool_calls: List[str] = []
         self.answers: List[str] = []
         self.tokens: int = 0
@@ -42,6 +47,13 @@ class _RecordingCallbacks:
 
     # AgentCallbacks 兼容面（鸭子类型，全部可选）
     def is_cancelled(self) -> bool:
+        if self._deadline and time.monotonic() >= self._deadline:
+            return True
+        if callable(self._cancel_checker):
+            try:
+                return bool(self._cancel_checker())
+            except Exception:
+                return False
         return False
 
     def on_content(self, text: str) -> None:
@@ -123,7 +135,9 @@ def _replay_config(cfg):
 
 
 def make_executor(llm_factory, config_factory, *, max_iterations: int = 15,
-                  session_hooks=None) -> Any:
+                  session_hooks=None,
+                  cancel_checker: Optional[Callable[[], bool]] = None,
+                  deadline: float = 0.0) -> Any:
     """构造回放执行器工厂：``executor(workspace, task_text) -> ExecResult dict``。
 
     ``llm_factory()`` 返回（可共享的）主模型客户端；``config_factory()`` 返回
@@ -139,7 +153,8 @@ def make_executor(llm_factory, config_factory, *, max_iterations: int = 15,
         cfg.max_iterations = int(max_iterations)
         # 回放会话不弹确认/不写用户记忆：只跑任务本身
         cfg.always_confirm_code = False
-        cb = _RecordingCallbacks()
+        cb = _RecordingCallbacks(cancel_checker,
+                                 getattr(_executor, "deadline", deadline))
         t0 = time.perf_counter()
         try:
             agent = Agent(llm=llm_factory(), config=cfg, callbacks=cb)
@@ -170,7 +185,9 @@ def make_executor(llm_factory, config_factory, *, max_iterations: int = 15,
     return _executor
 
 
-def make_editor(llm_factory, config_factory, *, max_iterations: int = 30):
+def make_editor(llm_factory, config_factory, *, max_iterations: int = 30,
+                cancel_checker: Optional[Callable[[], bool]] = None,
+                deadline: float = 0.0):
     """构造编辑器会话工厂：``editor(workspace, mission) -> reply text``。
 
     编辑器 Agent 的工作区即证据目录（含 harness/、rollouts/ 等）。会话结束后
@@ -185,7 +202,8 @@ def make_editor(llm_factory, config_factory, *, max_iterations: int = 30):
         cfg.workspace = workspace
         cfg.max_iterations = int(max_iterations)
         cfg.always_confirm_code = False
-        cb = _RecordingCallbacks()
+        cb = _RecordingCallbacks(
+            cancel_checker, getattr(_editor, "deadline", deadline))
         agent = Agent(llm=llm_factory(), config=cfg, callbacks=cb)
         try:
             reply = agent.run(mission)
@@ -201,7 +219,9 @@ def make_editor(llm_factory, config_factory, *, max_iterations: int = 30):
     return _editor
 
 
-def make_selector(llm_factory, config_factory, *, max_iterations: int = 8):
+def make_selector(llm_factory, config_factory, *, max_iterations: int = 8,
+                  cancel_checker: Optional[Callable[[], bool]] = None,
+                  deadline: float = 0.0):
     """构造选择器会话工厂：``selector(mission, candidates_dir) -> reply text``。
 
     工作区取候选目录的父目录，使 mission 里的 ``candidates/<id>.md`` 可直接
@@ -215,7 +235,8 @@ def make_selector(llm_factory, config_factory, *, max_iterations: int = 8):
         cfg.workspace = str(Path(candidates_dir).resolve().parent)
         cfg.max_iterations = int(max_iterations)
         cfg.always_confirm_code = False
-        cb = _RecordingCallbacks()
+        cb = _RecordingCallbacks(
+            cancel_checker, getattr(_selector, "deadline", deadline))
         agent = Agent(llm=llm_factory(), config=cfg, callbacks=cb)
         try:
             reply = agent.run(mission)
@@ -232,14 +253,40 @@ def make_selector(llm_factory, config_factory, *, max_iterations: int = 8):
 
 
 def _collect_artifacts(workspace: str) -> List[str]:
-    """列出工作区里新增/修改的非目录工件（相对路径，限数量）。"""
+    """列出新增/修改的非目录工件（相对路径，限数量）。
+
+    ReplayRunner 在执行前写入基线清单；没有清单时退化为"所有普通文件"，
+    仅兼容旧的自定义执行器。
+    """
+    from .replay import _BASELINE_FILE as BASELINE
+
+    baseline: Dict[str, List[int]] = {}
+    try:
+        with open(os.path.join(workspace, BASELINE), encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            baseline = data
+    except Exception:
+        pass
+
     out: List[str] = []
     for root, dirs, files in os.walk(workspace):
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__",
                                                  ".agent", "knowledge_base",
                                                  "library", "harness", "logs")]
         for f in files:
-            out.append(os.path.relpath(os.path.join(root, f), workspace))
+            if f == BASELINE:
+                continue
+            path = os.path.join(root, f)
+            rel = os.path.relpath(path, workspace).replace(os.sep, "/")
+            try:
+                st = os.stat(path)
+                sig = [st.st_mtime_ns, st.st_size]
+            except OSError:
+                continue
+            if baseline and baseline.get(rel) == sig:
+                continue
+            out.append(rel)
             if len(out) >= 50:
                 return out
     return out

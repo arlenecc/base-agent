@@ -5,6 +5,14 @@
 from __future__ import annotations
 
 import os
+from contextlib import contextmanager
+
+try:  # Windows 无 fcntl：退化为进程内锁（类级 Lock 仍生效）
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
+
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -19,6 +27,26 @@ class LedgerEntry:
     wall_s: float = 0.0
     ok: bool = True
     error: str = ""
+
+
+@contextmanager
+def _cross_process_lock(path: str):
+    """跨进程文件锁：多实例/回放子进程的限额与单飞不能互相覆盖。"""
+    if fcntl is None:
+        yield
+        return
+    lock_path = f"{path}.lock"
+    try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
+        with open(lock_path, "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        # 文件锁不可用时仍由类级 threading.Lock 保证进程内一致。
+        yield
 
 
 class Ledger:
@@ -90,6 +118,8 @@ class DailyBudget:
     path: str
     day: str = ""
     count: int = 0
+    # 每任务每日去重也落盘，避免进程重启后同一任务重复触发。
+    tasks: Dict[str, str] = field(default_factory=dict, repr=False)
     _dirty: bool = field(default=False, repr=False)
 
     _lock = threading.Lock()
@@ -102,28 +132,32 @@ class DailyBudget:
                 data = json.load(f)
             self.day = str(data.get("day", ""))
             self.count = int(data.get("count", 0))
+            raw_tasks = data.get("tasks")
+            self.tasks = ({str(k): str(v) for k, v in raw_tasks.items()}
+                          if isinstance(raw_tasks, dict) else {})
         except (OSError, ValueError, TypeError):
             self.day = ""
             self.count = 0
+            self.tasks = {}
 
     def _persist(self) -> None:
         from ..atomic_io import atomic_write_json
         try:
             os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-            atomic_write_json(self.path, {"day": self.day, "count": self.count})
+            atomic_write_json(self.path, {
+                "day": self.day, "count": self.count, "tasks": self.tasks})
         except OSError:
             pass
 
     def allow(self, max_per_day: int) -> bool:
         """检查并**原子预留**一个名额，防止长任务期间并发请求全部通过。"""
         import datetime
-        with self._lock:
+        with self._lock, _cross_process_lock(self.path):
             today = datetime.date.today().isoformat()
+            self._load()  # 每次取磁盘最新值，避免多实例各自持有旧 count
             if self.day != today:
-                self._load()
-                if self.day != today:
-                    self.day = today
-                    self.count = 0
+                self.day = today
+                self.count = 0
             if self.count >= max(0, int(max_per_day)):
                 return False
             self.count += 1
@@ -133,3 +167,32 @@ class DailyBudget:
     def record(self) -> None:
         """兼容旧调用点：名额已在 allow() 预留，这里不再重复计数。"""
         return None
+
+    def task_done(self, key: str) -> bool:
+        """该任务指纹今天是否已跑过（跨进程有效）。"""
+        import datetime
+        if not key:
+            return False
+        with self._lock, _cross_process_lock(self.path):
+            today = datetime.date.today().isoformat()
+            self._load()
+            if self.day != today:
+                self.day = today
+                self.count = 0
+                self.tasks = {}
+            return self.tasks.get(key) == today
+
+    def mark_task(self, key: str) -> None:
+        """落盘标记某任务今天已跑过。"""
+        import datetime
+        if not key:
+            return
+        with self._lock, _cross_process_lock(self.path):
+            today = datetime.date.today().isoformat()
+            self._load()
+            if self.day != today:
+                self.day = today
+                self.count = 0
+                self.tasks = {}
+            self.tasks[key] = today
+            self._persist()

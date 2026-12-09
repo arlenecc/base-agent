@@ -119,15 +119,26 @@ class _FileTool(Tool):
         self.config = config
         self.registry = registry
 
-    def _resolve(self, path: str) -> str:
+    def _resolve(self, path: str, *, write: bool = False) -> str:
         # Use realpath (not abspath) so symlinks pointing outside the workspace
         # are resolved and rejected — abspath leaves symlinks unresolved, which
         # means a symlink inside the workspace to /etc would pass the prefix
         # check and allow escaping the workspace.
         ws = os.path.realpath(self.config.workspace)
+        roots = [ws]
+        # 只读根（委派子代理用）：子代理写 scratch，但需要读父工作区的文件。
+        # 仅对读操作生效；写/删/移动/复制仍严格限制在 workspace 内。
+        if not write:
+            for root in getattr(self.config, "extra_read_roots", None) or []:
+                try:
+                    rp = os.path.realpath(str(root))
+                except (TypeError, ValueError):
+                    continue
+                if rp and rp not in roots:
+                    roots.append(rp)
         full = path if os.path.isabs(path) else os.path.join(ws, path)
         full = os.path.realpath(full)
-        if not (full == ws or full.startswith(ws + os.sep)):
+        if not any(full == r or full.startswith(r + os.sep) for r in roots):
             raise PermissionError(f"Path '{path}' is outside the workspace")
         return full
 
@@ -221,7 +232,7 @@ class FileWriteTool(_FileTool):
     def run(self, path: str, content: str) -> ToolResult:
         raise_if_cancelled()
         try:
-            full = self._resolve(path)
+            full = self._resolve(path, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         # 写入上限：模型偶尔会吐出几十 MB 的字符串（幻觉出的「完整文件」），
@@ -287,7 +298,7 @@ class FileAppendTool(_FileTool):
     def run(self, path: str, content: str) -> ToolResult:
         raise_if_cancelled()
         try:
-            full = self._resolve(path)
+            full = self._resolve(path, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         if not isinstance(content, str):
@@ -338,7 +349,7 @@ class FileModifyTool(_FileTool):
         if not old:
             return ToolResult(False, error="'old' 不能为空字符串（会破坏整份文件）")
         try:
-            full = self._resolve(path)
+            full = self._resolve(path, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         if not os.path.isfile(full):
@@ -503,7 +514,7 @@ class FileDeleteTool(_FileTool):
     def run(self, path: str) -> ToolResult:
         raise_if_cancelled()
         try:
-            full = self._resolve(path)
+            full = self._resolve(path, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         ws = os.path.realpath(self.config.workspace)
@@ -540,8 +551,8 @@ class FileMoveTool(_FileTool):
     def run(self, source: str, destination: str) -> ToolResult:
         raise_if_cancelled()
         try:
-            src = self._resolve(source)
-            dst = self._resolve(destination)
+            src = self._resolve(source, write=True)
+            dst = self._resolve(destination, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         ws = os.path.realpath(self.config.workspace)
@@ -577,7 +588,7 @@ class FileCopyTool(_FileTool):
         raise_if_cancelled()
         try:
             src = self._resolve(source)
-            dst = self._resolve(destination)
+            dst = self._resolve(destination, write=True)
         except PermissionError as e:
             return ToolResult(False, error=str(e))
         if not os.path.lexists(src):

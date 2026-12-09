@@ -477,6 +477,8 @@ def test_session_snapshot_restore_roundtrip():
     assert s.turns[0].tool_calls[0].name == "file_tools"
     assert s.turns[0].tool_results[0]["content"] == "x"
     assert s.restore({"version": 99}) is False
+    assert s.snapshot(max_turns=0)["turns"] == []
+    assert s.restore({"version": 1, "turns": [], "working": []}) is False
 
 
 def test_session_folds_and_never_dangles(cfg):
@@ -699,6 +701,62 @@ def test_kernel_guard_attributes_delegate_to_guard_state(cfg):
     assert k._plan_nudged == 1
     k.reset_guards()
     assert k._finish_nudge == 0 and k._plan_nudged == 0
+
+
+def test_schema_budget_shortens_then_drops_optional_tools(cfg):
+    """schema 常驻前缀超预算：先截描述，再按优先级停用可选工具（核心保留）。"""
+    from agent.kernel.loop import KernelLoop
+
+    k = KernelLoop.__new__(KernelLoop)
+    k.config = cfg
+    k.budget = ContextBudget(30_000)
+    k.log = lambda *a, **kw: None
+    k._trace = lambda *a, **kw: None
+    schemas = [
+        {"type": "function", "function": {
+            "name": "web_scan", "description": "x" * 2000, "parameters": {}}},
+        {"type": "function", "function": {
+            "name": "file_tools", "description": "y" * 2000, "parameters": {}}},
+    ]
+    cfg.kernel_max_schema_tokens = 80
+    fitted, tokens = k._fit_schema_budget(schemas)
+    names = [s["function"]["name"] for s in fitted]
+    assert "file_tools" in names        # 核心工具不因预算被停用
+    assert "web_scan" not in names      # 可选工具先降级
+    assert tokens < 80 or names == ["file_tools"]
+
+
+def test_schema_budget_noop_when_within_budget(cfg):
+    from agent.kernel.loop import KernelLoop
+
+    k = KernelLoop.__new__(KernelLoop)
+    k.config = cfg
+    k.budget = ContextBudget(30_000)
+    k.log = lambda *a, **kw: None
+    k._trace = lambda *a, **kw: None
+    schemas = [{"type": "function", "function": {
+        "name": "file_tools", "description": "short", "parameters": {}}}]
+    fitted, _ = k._fit_schema_budget(schemas)
+    assert fitted is schemas or fitted == schemas
+    assert fitted[0]["function"]["description"] == "short"
+
+
+def test_tool_available_reads_current_schema_names(cfg):
+    """门禁按实际工具面判断：子代理/精简注册没有 update_plan 时必须能识别。"""
+    from agent.kernel.loop import KernelLoop
+
+    k = KernelLoop.__new__(KernelLoop)
+    k.config = cfg
+    k.budget = ContextBudget(30_000)
+    k._tool_mode = "full"
+    k._schema_tokens = 0
+    k._lite_schemas = None
+    k._schemas = [
+        {"type": "function", "function": {"name": "file_tools",
+                                          "description": "", "parameters": {}}},
+    ]
+    assert k._tool_available("file_tools") is True
+    assert k._tool_available("update_plan") is False
 
 
 # ---------------------------------------------------------------------------

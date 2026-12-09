@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -26,8 +28,30 @@ _MAX_BYTES = 8 * 1024 * 1024
 _KEEP_ROTATIONS = 5
 _ENV_DISABLE = "BASE_AGENT_TRACE"
 
+_SENSITIVE_KEY = re.compile(
+    r"(api[_-]?key|token|secret|password|passwd|credential|authorization|cookie)",
+    re.I)
+_REDACTED = "***REDACTED***"
+
+
+def _redact_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """trace 旁路也不能成为密钥泄漏通道。"""
+    out: Dict[str, Any] = {}
+    for k, v in fields.items():
+        if _SENSITIVE_KEY.search(str(k)):
+            out[k] = _REDACTED
+        elif isinstance(v, dict):
+            out[k] = _redact_fields(v)
+        elif isinstance(v, list):
+            out[k] = [_redact_fields(x) if isinstance(x, dict) else x
+                      for x in v[:50]]
+        else:
+            out[k] = v
+    return out
+
 _tracers: Dict[str, "Tracer"] = {}
 _tracers_lock = threading.Lock()
+_tracers_closed = False
 
 
 class Tracer:
@@ -41,6 +65,7 @@ class Tracer:
         self._path: Optional[Path] = None
         self._run_id = 0
         self._dropped = 0
+        self._session = uuid.uuid4().hex[:12]
 
     # ------------------------------------------------------------------
     def new_run(self) -> int:
@@ -52,6 +77,10 @@ class Tracer:
     @property
     def run_id(self) -> int:
         return self._run_id
+
+    def run_key(self) -> str:
+        """跨进程唯一 run 标识（pid + tracer 实例 + 本进程序号）。"""
+        return f"{os.getpid()}-{self._session}-{self._run_id}"
 
     @property
     def dropped(self) -> int:
@@ -105,19 +134,27 @@ class Tracer:
         if not self.enabled:
             return
         try:
+            safe_fields = _redact_fields(fields)
+            parent = safe_fields.pop("parent_span", "")
             rec: Dict[str, Any] = {
                 "ts": round(time.time(), 3),
                 "event": event,
                 "run": self._run_id,
+                "run_key": self.run_key(),
+                "pid": os.getpid(),
+                "session": self._session,
+                "span_id": uuid.uuid4().hex[:12],
                 "tid": threading.get_ident(),
             }
-            for k, v in fields.items():
+            if parent:
+                rec["parent_span"] = parent
+            for k, v in safe_fields.items():
                 if v is None:
                     continue
                 if isinstance(v, (str, int, float, bool)):
                     rec[k] = v
                 else:
-                    rec[k] = str(v)[:400]
+                    rec[k] = json.dumps(v, ensure_ascii=False, default=str)[:400]
             line = json.dumps(rec, ensure_ascii=False, default=str)
         except Exception:
             return
@@ -138,6 +175,13 @@ class Tracer:
                     return
                 self._fh.write(line + "\n")
                 self._fh.flush()
+                # 长驻进程按大小轮转：旧实现只在 _open() 时检查，文件一旦
+                # 打开就再也不检查，8MB 上限形同虚设。
+                if self._path is not None and self._path.stat().st_size >= _MAX_BYTES:
+                    self._fh.close()
+                    self._fh = None
+                    self._rotate(self._path)
+                    self._path = None
             except Exception:
                 self._dropped += 1
                 try:
@@ -146,6 +190,10 @@ class Tracer:
                 except Exception:
                     pass
                 self._fh = None
+
+    def stage(self, name: str, **metrics: Any) -> None:
+        """结构化阶段指标（prefill/kv/warmup/compression/harness_apply…）。"""
+        self.emit("stage", stage=name, **metrics)
 
     def close(self) -> None:
         with self._lock:
@@ -169,13 +217,19 @@ class _NullTracer(Tracer):
     def new_run(self) -> int:  # noqa: D102
         return 0
 
+    def stage(self, name: str, **metrics: Any) -> None:  # noqa: D102
+        return
+
 
 def get_tracer(workspace: str, enabled: bool = True) -> Tracer:
-    """按工作区取（并缓存）tracer；禁用时返回零开销替身。"""
-    if not enabled or os.environ.get(_ENV_DISABLE, "1") == "0":
+    """按工作区取（并缓存）tracer；禁用/已关闭时返回零开销替身。"""
+    global _tracers_closed
+    if not enabled or _tracers_closed or os.environ.get(_ENV_DISABLE, "1") == "0":
         return _NullTracer()
     key = str(workspace or ".")
     with _tracers_lock:
+        if _tracers_closed:
+            return _NullTracer()
         t = _tracers.get(key)
         if t is None:
             t = Tracer(str(Path(key) / "logs"), enabled=True)
@@ -184,8 +238,10 @@ def get_tracer(workspace: str, enabled: bool = True) -> Tracer:
 
 
 def close_all() -> None:
-    """退出时关闭全部缓存 tracer 的文件句柄。"""
+    """退出时关闭全部缓存 tracer，并拒绝后续重建。"""
+    global _tracers_closed
     with _tracers_lock:
+        _tracers_closed = True
         tracers = list(_tracers.values())
         _tracers.clear()
     for t in tracers:

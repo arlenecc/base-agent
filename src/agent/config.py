@@ -62,8 +62,14 @@ class AgentConfig:
     # （httpx 仍会读 HTTP(S)_PROXY 环境变量，但不会读系统级代理设置——
     # GUI 启动的应用常没有代理环境变量，直连被墙目标会一直 30s 超时）。
     web_proxy: str = ""
+    # 工具子进程默认剔除密钥类环境变量；沙箱/IDE 自身的中继变量必须保留，
+    # 否则 shell_run 会报 "Brokered program policy check unavailable"。
+    scrub_tool_env: bool = True
     # 单个工具结果注入上下文的字符上限（L1 裁剪后的目标值）。
     kernel_max_tool_chars: int = 6_000
+    # 工具 schema 常驻前缀的 token 预算；0 = 自动取 ContextBudget.tools 配额。
+    # 必须与预算同源，否则校验通过但记账超支（从 RAW 配额静默扣回）。
+    kernel_max_schema_tokens: int = 0
     # L3 折叠摘要区保留的最大摘要行数。
     kernel_max_digest_lines: int = 40
     # 多级记忆管理（L0~L4）常驻提示开关。默认关闭：不把 L0 META-SOP 与
@@ -493,6 +499,11 @@ class AgentConfig:
     rsi_auto_max_per_day: int = 3
     # 编辑器会话（INV/DOM/组合/反思）的最大轮数。
     rsi_editor_max_iterations: int = 30
+    # 单次改进的成本硬上限（0 = 用内置默认，见 RSI_DEFAULT_TOKEN_BUDGET）。
+    rsi_token_budget: int = 0
+    rsi_wall_budget_s: float = 0.0
+    # 采纳回归门的 holdout 任务；成对回放 base/候选，任一回退超过噪声地板即 KEEP_BASE。
+    rsi_holdout_tasks: list = field(default_factory=list)
 
     # ---- 结构化 trace（见 src/agent/trace.py）----
     # 把每轮关键事件（run/tool/consolidate/guard/exit/rsi）写成 JSONL，落在
@@ -517,7 +528,8 @@ class AgentConfig:
                    "rag_condense_max_chars", "memory_fact_extract_interval_hours",
                    "kernel_max_context_tokens", "kernel_raw_turns",
                    "kernel_consolidate_every", "kernel_max_tool_chars",
-                   "kernel_max_digest_lines", "rag_ocr_pool_size",
+                   "kernel_max_digest_lines", "kernel_max_schema_tokens",
+                   "rag_ocr_pool_size",
                    "rag_docling_pool_size",
                    "rag_binary_prefilter_top",
                    "aux_max_tokens", "aux_top_k",
@@ -533,7 +545,7 @@ class AgentConfig:
                    "rag_decision_coarse_k", "rag_decision_core_top",
                    "rag_decision_top_n",
                    "rsi_k", "rsi_auto_max_per_day",
-                   "rsi_editor_max_iterations")
+                   "rsi_editor_max_iterations", "rsi_token_budget")
     _FLOAT_FIELDS = ("temperature", "top_p", "min_p", "repetition_penalty",
                      "request_timeout", "context_shrink_ratio",
                      "rag_rerank_min_similarity",
@@ -545,7 +557,8 @@ class AgentConfig:
                      # 这些是 float/bool 却被错分进 _STR_FIELDS —— config.json
                      # 里手写成 "2.0" 或 2 后，运行期 set_ocr_scale_config 会
                      # 把 str 当 truthy（bool）或对 float 比较报错。
-                     "rag_ocr_scale_base", "rag_ocr_scale_table")
+                     "rag_ocr_scale_base", "rag_ocr_scale_table",
+                     "rsi_wall_budget_s")
     _STR_FIELDS = ("base_url", "api_key", "model", "workspace", "knowledge_base",
                    "rag_embedding_model", "rag_rerank_model", "rag_pdf_engine",
                    "rag_ocr_engine", "rag_ocr_model_name", "rag_ocr_model_path",
@@ -565,6 +578,7 @@ class AgentConfig:
                    "rag_decision_model_path", "rag_partitions",
                    "rsi_mode")
     _BOOL_FIELDS = ("rag_rerank_enabled", "rag_auto_ingest", "always_confirm_code",
+                    "scrub_tool_env",
                     "rag_ocr_coreml", "rag_ocr_preprocess", "rag_ocr_binarize",
                     "rag_ocr_scale_dynamic", "aux_llm_enabled",
                     "local_llm_enable_thinking", "aux_local_llm_enable_thinking",
@@ -921,9 +935,30 @@ class AgentConfig:
                 return p
         return None
 
+    @staticmethod
+    def list_config_backups(path: str) -> List[str]:
+        import glob
+        return sorted(glob.glob(f"{path}.bak-*"))
+
+    @staticmethod
+    def restore_config_backup(path: str, backup: str) -> bool:
+        """从指定备份恢复 config.json（调用方负责重载到 UI）。"""
+        import shutil
+        import os
+        if not backup or not os.path.isfile(backup):
+            return False
+        try:
+            shutil.copy2(backup, path)
+            return True
+        except OSError:
+            return False
+
     def save(self, path: str) -> None:
         import json
-        import tempfile
+        import shutil
+        import time
+
+        from .atomic_io import atomic_write_json
 
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         # 保留「本软件不认识的键」：config.json 可能与另一个共用 ~/.base-agent
@@ -941,24 +976,21 @@ class AgentConfig:
                 pass
         for name in type(self).__dataclass_fields__:
             out[name] = getattr(self, name)
-        # 原子写：先写临时文件再 os.replace。旧实现直接 open(path, "w")，
-        # 写一半崩溃（断电/强杀）会留下截断的 JSON，下次启动 load() 直接抛
-        # JSONDecodeError 导致程序无法启动。
-        # tmp 名唯一：固定 `path + ".tmp"` 在两个线程同时保存时互相覆盖。
-        fd, tmp = tempfile.mkstemp(prefix=".config.", suffix=".tmp",
-                                   dir=os.path.dirname(path) or ".")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(out, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-        except BaseException:
+        # 配置版本备份：保存前留一份时间戳快照（最多 5 份），供 UI 回退。
+        if os.path.isfile(path):
             try:
-                os.unlink(tmp)
+                backup = f"{path}.bak-{time.time_ns()}"
+                shutil.copy2(path, backup)
+                backups = sorted(
+                    p for p in __import__("glob").glob(f"{path}.bak-*")
+                )
+                for old in backups[:-5]:
+                    os.unlink(old)
             except OSError:
                 pass
-            raise
+        # 统一原子写：唯一 tmp + fsync + 继承原文件权限（旧实现新建文件
+        # 会变成 0600，破坏与本软件共享 config.json 的其它工具）。
+        atomic_write_json(path, out, indent=2)
 
     def ensure_workspace(self) -> str:
         os.makedirs(self.workspace, exist_ok=True)

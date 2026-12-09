@@ -75,8 +75,9 @@ def _factor() -> float:
     key = _calibration_key.get()
     if key == "default":
         return _calibration
-    with _calibration_lock:
-        return _calibrations.get(key, 1.0)
+    # 热路径（流式 chunk / 每轮渲染）不能有锁：dict.get 在 CPython 下原子，
+    # 读到旧系数最多造成一次估算误差，不会破坏状态。
+    return _calibrations.get(key, 1.0)
 
 
 def _set_factor(value: float) -> None:
@@ -86,6 +87,8 @@ def _set_factor(value: float) -> None:
         _calibration = value
     else:
         with _calibration_lock:
+            if len(_calibrations) >= 128 and key not in _calibrations:
+                _calibrations.pop(next(iter(_calibrations)))
             _calibrations[key] = value
 
 

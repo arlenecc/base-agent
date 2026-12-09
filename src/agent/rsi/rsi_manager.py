@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import shutil
@@ -20,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from . import library as libmod
 from . import reflection as refl_mod
@@ -55,6 +56,7 @@ class ImprovementOutcome:
     harness: Tree = field(default_factory=dict)
     library_entry: Optional[str] = None
     ledger: Optional[Ledger] = None
+    evaluation: Dict = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -81,7 +83,9 @@ class RSIManager:
                  domain_of: Optional[Callable[[str], str]] = None,
                  token_budget: int = DEFAULT_TOKEN_BUDGET,
                  wall_budget_s: float = DEFAULT_WALL_BUDGET_S,
-                 trace_enabled: bool = True):
+                 trace_enabled: bool = True,
+                 cancel_checker: Optional[Callable[[], bool]] = None,
+                 holdout_tasks: Optional[Sequence[str]] = None):
         self.workspace = Path(workspace)
         self.executor = executor
         self.editor = editor
@@ -92,14 +96,19 @@ class RSIManager:
         self.library_root = Path(library_root) if library_root else (
             self.workspace / "library")
         self.domain_of = domain_of or (lambda _task: "general")
-        self.token_budget = int(token_budget)
-        self.wall_budget_s = float(wall_budget_s)
+        # 0 表示“沿用内置默认”，而不是关闭预算。
+        self.token_budget = int(token_budget) or DEFAULT_TOKEN_BUDGET
+        self.wall_budget_s = float(wall_budget_s) or DEFAULT_WALL_BUDGET_S
         self.trace_enabled = bool(trace_enabled)
+        self.cancel_checker = cancel_checker
+        self.holdout_tasks = list(holdout_tasks or [])
         surface.ensure_harness_dir(str(self.workspace))
         self._daily = DailyBudget(
             str(self.workspace / "harness" / ".rsi_state.json"))
         # 单飞锁 + 每任务每日一次（auto 限频：每任务最多 1 轮、每日上限）
         self._improve_lock = threading.Lock()
+        # 回滚与改进必须互斥：否则 git reset 会丢弃后台 apply 已写未提交的文件。
+        self._rollback_lock = threading.Lock()
         self._task_days: Dict[str, str] = {}
 
     # ------------------------------------------------------------------
@@ -112,16 +121,14 @@ class RSIManager:
         return re_normalize(task_text or "")
 
     def _mark_done(self, task_text: str) -> None:
-        import datetime
         key = self._task_key(task_text)
         if key:
-            self._task_days[key] = datetime.date.today().isoformat()
+            self._task_days[key] = self._daily.day or ""
+            self._daily.mark_task(key)
 
     def _done_today(self, task_text: str) -> bool:
-        import datetime
         key = self._task_key(task_text)
-        return (bool(key)
-                and self._task_days.get(key) == datetime.date.today().isoformat())
+        return bool(key) and self._daily.task_done(key)
 
     def should_trigger(self, *, user_requested: bool = False,
                        failure_snapshot: str = "",
@@ -146,7 +153,9 @@ class RSIManager:
     # ------------------------------------------------------------------
     def improve(self, task_text: str, *, task_id: str = "",
                 mode: Optional[str] = None, k: Optional[int] = None,
-                adopt: bool = True) -> ImprovementOutcome:
+                adopt: bool = True,
+                holdout_tasks: Optional[Sequence[str]] = None
+                ) -> ImprovementOutcome:
         """对单个任务跑一次完整改进。``adopt=False`` 时只产出结果不写回。"""
         out = ImprovementOutcome(task_id=task_id or _task_id(task_text))
         if not self.available():
@@ -168,6 +177,17 @@ class RSIManager:
 
         work_dir: Optional[Path] = None
         try:
+            if callable(self.cancel_checker) and self.cancel_checker():
+                out.errors.append("cancelled before improvement started")
+                return out
+            deadline = (time.monotonic() + self.wall_budget_s
+                        if self.wall_budget_s > 0 else 0.0)
+            for factory in (self.executor, self.editor, self.selector):
+                if factory is not None:
+                    try:
+                        setattr(factory, "deadline", deadline)
+                    except Exception:
+                        pass
             base_tree = surface.read_tree(surface.harness_dir(str(self.workspace)))
             domain = self.domain_of(task_text)
             lib = libmod.Library(self.library_root, domain)
@@ -183,7 +203,10 @@ class RSIManager:
                           selector=self.selector, work_dir=work_dir,
                           library_dir=lib.context_dir(), overrides=overrides,
                           token_budget=self.token_budget,
-                          wall_budget_s=self.wall_budget_s)
+                          wall_budget_s=self.wall_budget_s,
+                          holdout_tasks=(holdout_tasks
+                                         if holdout_tasks is not None
+                                         else self.holdout_tasks))
                 if mode in ("agg", "seq"):
                     kw["k"] = k
                 result = runner.run_task_level(mode, **kw)
@@ -197,6 +220,8 @@ class RSIManager:
 
             out.ok = True
             out.ledger = result.ledger
+            out.evaluation = dict(result.evaluation or {})
+            out.errors.extend(result.errors[:5])
             out.fell_back = result.fell_back
             out.kept_base = result.kept_base
             out.adopted = not result.kept_base and bool(result.adopted_harness)
@@ -235,7 +260,8 @@ class RSIManager:
                             adopted_tree=result.adopted_harness,
                             adopted_label=result.adopted_label,
                             why=(result.selection.why if result.selection else ""),
-                            reflection=ref)
+                            reflection=ref,
+                            rollouts=list(result.rollouts.values()))
                         if entry is not None:
                             out.library_entry = str(entry)
             except Exception as exc:
@@ -247,7 +273,7 @@ class RSIManager:
                     self.apply(out)
                 except Exception as exc:
                     out.errors.append(f"apply failed: {type(exc).__name__}: {exc}")
-            self._write_effect_record(out)
+            self._write_effect_record(out, domain)
             self._trace_outcome(out)
             return out
         finally:
@@ -278,7 +304,7 @@ class RSIManager:
         except Exception:
             pass
 
-    def _write_effect_record(self, out: ImprovementOutcome) -> None:
+    def _write_effect_record(self, out: ImprovementOutcome, domain: str) -> None:
         """把一次改进的成本与结果落盘，供下一轮 selector / 事后复盘使用。"""
         try:
             ledger = out.ledger.to_dict() if out.ledger else {}
@@ -296,10 +322,10 @@ class RSIManager:
                 "library_entry": out.library_entry,
                 "tokens": ledger.get("total_tokens", 0),
                 "wall_s": ledger.get("elapsed_s", 0),
+                "evaluation": out.evaluation,
                 "errors": out.errors[:5],
             }
-            lib = libmod.Library(self.library_root,
-                                 self.domain_of(out.task_id))
+            lib = libmod.Library(self.library_root, domain)
             lib.write_record(record)
         except Exception as exc:
             logger.debug("RSI effect record failed: %s", exc)
@@ -309,6 +335,7 @@ class RSIManager:
     # ------------------------------------------------------------------
     def apply(self, outcome: ImprovementOutcome) -> Path:
         """把采纳的 harness 树写回工作区 harness 目录，并提交 git。"""
+        t0 = time.monotonic()
         root = surface.harness_dir(str(self.workspace))
         # 备份旧树（比 git 更直接的回退，git 不可用时也有兜底）。
         # 用纳秒而非秒：同一秒内连续两次采纳（auto 后台 + 显式指令）会让
@@ -317,6 +344,7 @@ class RSIManager:
         backup = root.parent / (root.name + f".bak-{time.time_ns()}")
         if root.is_dir():
             shutil.copytree(root, backup, dirs_exist_ok=True)
+            self._prune_backups(root)
         surface.write_tree(root, outcome.harness)
         # 编辑面 → 执行面：运行时技能检索器扫的是 <workspace>/skills/，
         # 不是 harness/skills/（见 base.py get_skill_retriever /
@@ -329,7 +357,205 @@ class RSIManager:
         except Exception:
             pass
         _git_commit(root, f"rsi: adopt harness for {outcome.task_id[:40]}")
+        try:
+            from ..trace import get_tracer
+            get_tracer(str(self.workspace), self.trace_enabled).stage(
+                "harness_apply", task_id=outcome.task_id,
+                files=len(outcome.harness),
+                wall_s=round(time.monotonic() - t0, 3))
+        except Exception:
+            pass
         return root
+
+    def _prune_backups(self, root: Path, keep: int = 10) -> None:
+        """备份只保留最近 N 份，避免每次采纳都留一份完整 harness。"""
+        try:
+            backups = sorted(
+                (p for p in root.parent.glob(root.name + ".bak-*")
+                 if p.is_dir()), key=lambda p: p.name, reverse=True)
+            for old in backups[max(1, int(keep)):]:
+                shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # 变更历史 / 回滚入口
+    #
+    # apply() 已留下两种回退点（harness 内 git 提交 + `.bak-<ns>` 目录），但
+    # 之前没有任何入口能看到「改了什么、为什么、怎么回退」——用户只能手动
+    # 翻目录。这里提供只读历史与一次性回滚，供 UI / 宿主调用。
+    # ------------------------------------------------------------------
+    def history(self, limit: int = 20) -> List[Dict[str, str]]:
+        """列出 harness 变更历史（git 提交优先；无 git 时退回备份目录）。"""
+        root = surface.harness_dir(str(self.workspace))
+        return harness_history(root, limit=limit)
+
+    def rollback(self, target: str = "") -> str:
+        """回滚 harness；与后台改进互斥，避免 git reset 丢数据。"""
+        with self._rollback_lock, self._improve_lock:
+            root = surface.harness_dir(str(self.workspace))
+            return rollback_harness(root, self.workspace, target=target)
+
+
+def _git(root: Path, *args: str, timeout: float = 20.0) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], check=False,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def harness_history(root: Path, limit: int = 20) -> List[Dict[str, str]]:
+    """harness 目录的变更历史。
+
+    优先读 git 提交（含提交说明，能回答「改了什么 / 为什么」）；git 不可用或
+    尚未产生提交时，退回 ``<harness>.bak-*`` 备份目录列表（至少能回退）。
+    返回项：``{"kind": "git"|"backup", "ref": 提交号或备份名,
+    "date": ..., "message": ...}``。
+    """
+    items: List[Dict[str, str]] = []
+    if (root / ".git").is_dir():
+        try:
+            proc = _git(root, "log", f"-n{max(1, int(limit))}",
+                        "--format=%H%x1f%ci%x1f%s")
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    parts = line.split("\x1f")
+                    if len(parts) == 3:
+                        items.append({"kind": "git", "ref": parts[0],
+                                      "date": parts[1], "message": parts[2]})
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if items:
+        return items
+    # 无 git 历史：列备份目录（按名字里的纳秒时间戳倒序）
+    try:
+        backups = sorted(
+            (p for p in root.parent.glob(root.name + ".bak-*") if p.is_dir()),
+            key=lambda p: p.name, reverse=True)
+    except OSError:
+        backups = []
+    for path in backups[:max(1, int(limit))]:
+        items.append({
+            "kind": "backup", "ref": path.name,
+            "date": time.strftime(
+                "%Y-%m-%d %H:%M:%S",
+                time.localtime(path.stat().st_mtime)),
+            "message": "采纳 harness 前的自动备份",
+        })
+    return items
+
+
+def rollback_harness(root: Path, workspace: Path, target: str = "") -> str:
+    """把 harness 回滚到 ``target``（git 提交号 / 备份目录名）；空 = 上一个版本。
+
+    回滚后镜像技能到运行时目录并做一次新提交（保留「回滚过」这件事的历史，
+    而不是改写历史）。返回给用户看的结果说明；失败时抛 RuntimeError。
+    """
+    root = Path(root)
+    workspace = Path(workspace)
+    if not root.is_dir():
+        raise RuntimeError("harness 目录不存在，没有可回滚的变更")
+
+    target = (target or "").strip()
+    done = ""
+    if target.startswith(root.name + ".bak-") or target.startswith(".bak-"):
+        # 备份目录回滚：只覆盖文件，不动 .git（避免连历史一起回退）。
+        backup = root.parent / (
+            target if target.startswith(root.name) else f"{root.name}{target}")
+        if not backup.is_dir():
+            raise RuntimeError(f"备份不存在: {backup.name}")
+        _restore_tree(backup, root)
+        done = f"已回滚到备份 {backup.name}"
+    elif (root / ".git").is_dir():
+        rev = target or "HEAD~1"
+        proc = _git(root, "rev-parse", "--verify", rev)
+        if proc.returncode != 0 and not target:
+            # 只有一次采纳（或首次提交）时没有 HEAD~1：退回最近一次 .bak。
+            backups = sorted(
+                (p for p in root.parent.glob(root.name + ".bak-*")
+                 if p.is_dir()),
+                key=lambda p: p.name, reverse=True)
+            if backups:
+                _restore_tree(backups[0], root)
+                done = f"已回滚到备份 {backups[0].name}"
+                rev = ""
+        if proc.returncode != 0 and rev:
+            raise RuntimeError(f"git 提交不存在: {rev}")
+        if rev:
+            head = _git(root, "rev-parse", "--short", "HEAD").stdout.strip()
+            short = proc.stdout.strip()[:12]
+            if _git(root, "reset", "--hard", proc.stdout.strip()).returncode != 0:
+                raise RuntimeError(f"git 回滚失败: {rev}")
+            done = f"已回滚 harness 到提交 {short}（原 HEAD {head or '?'}）"
+    elif target:
+        raise RuntimeError(f"未知的回滚目标: {target}")
+    else:
+        raise RuntimeError("没有 git 历史；请指定 .bak-* 备份目录名")
+
+    _mirror_skills(root, workspace / "skills")
+    try:
+        from ..harness_loader import invalidate as _invalidate_harness
+        _invalidate_harness(str(workspace))
+    except Exception:
+        pass
+    _git_commit(root, f"rsi: rollback harness to {target or 'previous'}",
+                allow_empty=True)
+    return done
+
+
+def harness_diff(root: Path, target: str = "") -> str:
+    """返回当前 harness 相对 target 的统一 diff（git 提交或备份目录）。"""
+    root = Path(root)
+    target = (target or "").strip()
+    if (root / ".git").is_dir():
+        rev = target or "HEAD~1"
+        try:
+            proc = _git(root, "diff", rev, "--", ".")
+            if proc.returncode == 0:
+                return proc.stdout[:8000]
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if target.startswith(root.name + ".bak-") or target.startswith(".bak-"):
+        backup = root.parent / (
+            target if target.startswith(root.name) else f"{root.name}{target}")
+        if backup.is_dir():
+            lines: List[str] = []
+            current = {p.relative_to(root).as_posix(): p for p in root.rglob("*")
+                       if p.is_file() and ".git" not in p.parts}
+            previous = {p.relative_to(backup).as_posix(): p
+                        for p in backup.rglob("*") if p.is_file()}
+            for rel in sorted(set(current) | set(previous)):
+                a = (previous.get(rel).read_text(encoding="utf-8", errors="replace")
+                     if previous.get(rel) else "")
+                b = (current.get(rel).read_text(encoding="utf-8", errors="replace")
+                     if current.get(rel) else "")
+                lines.extend(difflib.unified_diff(
+                    a.splitlines(), b.splitlines(),
+                    fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm=""))
+            return "\n".join(lines)[:8000]
+    return "(无可用 diff；该版本可能没有 git 提交或备份内容)"
+
+
+def _restore_tree(backup: Path, root: Path) -> None:
+    """用备份完整覆盖 harness（保留 .git），删除备份中不存在的多余文件。"""
+    # 只覆盖不删除会让新版本独有的提示词/规则在回滚后残留，造成新旧混用。
+    for dst in list(root.iterdir()):
+        if dst.name == ".git":
+            continue
+        if not (backup / dst.name).exists():
+            try:
+                if dst.is_dir():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            except OSError:
+                pass
+    for src in backup.iterdir():
+        if src.name == ".git":
+            continue
+        dst = root / src.name
+        if src.is_dir():
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+        else:
+            shutil.copy2(src, dst)
 
 
 def _mirror_skills(harness_root: Path, runtime_root: Path) -> None:
@@ -337,18 +563,26 @@ def _mirror_skills(harness_root: Path, runtime_root: Path) -> None:
     surface.mirror_skills(harness_root, runtime_root)
 
 
-def _git_commit(root: Path, message: str) -> None:
-    """harness 目录内 git 提交；git 不可用/未初始化时静默跳过（有 .bak 兜底）。"""
+def _git_commit(root: Path, message: str,
+                allow_empty: bool = False) -> None:
+    """harness 目录内 git 提交；git 不可用/未初始化时静默跳过（有 .bak 兜底）。
+
+    ``allow_empty`` 供回滚使用：reset 后工作树与目标提交一致、没有 diff，
+    但「回滚过」本身必须留在历史里（否则用户看不到自己回退到哪）。
+    """
     try:
         if not (root / ".git").is_dir():
             subprocess.run(["git", "init", "-q"], cwd=root, check=False,
                            capture_output=True, timeout=20)
         subprocess.run(["git", "add", "-A"], cwd=root, check=False,
                        capture_output=True, timeout=20)
-        subprocess.run(["git", "-c", "user.name=base-agent",
-                        "-c", "user.email=agent@local",
-                        "commit", "-q", "-m", message],
-                       cwd=root, check=False, capture_output=True, timeout=20)
+        cmd = ["git", "-c", "user.name=base-agent",
+               "-c", "user.email=agent@local",
+               "commit", "-q", "-m", message]
+        if allow_empty:
+            cmd.insert(-2, "--allow-empty")
+        subprocess.run(cmd, cwd=root, check=False,
+                       capture_output=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         pass
 

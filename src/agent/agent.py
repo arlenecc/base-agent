@@ -10,6 +10,7 @@ import threading
 import time
 from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .config import AgentConfig
@@ -19,6 +20,7 @@ from .tools import (
     ToolRegistry, ToolResult, parse_args,
     reset_tool_execution_context, set_tool_execution_context,
 )
+from .tools.base import _redact_args
 from .tools import risk as _risk
 from .kernel import (
     ContextBudget, ExitReason, KernelHooks, KernelLoop, KernelResult, Session,
@@ -183,6 +185,16 @@ _INJECTION_DROP_ORDER = (
     "# Current time",
 )
 
+# 系统提示（base + L0/L1 + harness）的 token 上限：占 system 配额的 80%，
+# 剩余 20% 留给 volatile_context 的常驻注入（时间/记忆/技能/知识库状态）。
+# 不留余量的话，harness 一多就会把 volatile 全部挤掉，且超出的部分会被
+# ContextBudget 静默从历史预算里扣走。
+_SYSTEM_PROMPT_BUDGET_RATIO = 0.8
+# L1 索引在系统提示里的字符上限：L1 是索引不是正文，随会话增长必须有边界。
+_MAX_L1_INDEX_CHARS = 3000
+# harness 常驻文件的合并优先级：预算不足时先牺牲工具指引，安全约束最后才动。
+_HARNESS_PRIORITY = ("guardrails.md", "systemprompt.md", "tool_guidance.md")
+
 # ---------------------------------------------------------------------------
 # Harness 调优参数
 # ---------------------------------------------------------------------------
@@ -249,10 +261,21 @@ def _is_parallel_safe_op(name: str, args: Dict[str, Any]) -> bool:
 
 
 def _brief_tool_args(args: Any) -> str:
-    """trace 用的参数摘要：只留前 3 个键、每值截断，避免把大段代码写进日志。"""
+    """trace 用的参数摘要：脱敏 + 只留前 3 个键，每值截断。"""
     if not isinstance(args, dict):
         return ""
-    return " ".join(f"{k}={str(v)[:60]}" for k, v in list(args.items())[:3])
+    safe = _redact_args(args)
+    return " ".join(f"{k}={str(v)[:60]}" for k, v in list(safe.items())[:3])
+
+
+def _args_hash(args: Dict[str, Any]) -> str:
+    """确认对象指纹：确认后到执行前若参数被改写，必须重新确认。"""
+    try:
+        text = json.dumps(args, ensure_ascii=False, sort_keys=True,
+                          default=str)
+    except Exception:
+        text = repr(args)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def _trace_config_snapshot(config: AgentConfig) -> str:
@@ -298,6 +321,14 @@ class _ToolDispatcher:
                 return []
         return self._cache
 
+    def invalidate(self) -> None:
+        """工具集发生变化（MCP 后台注册完成）时清空缓存。
+
+        内核侧的 ``invalidate_schemas`` 只会丢掉它自己的引用，最终仍会回到
+        这里取列表；不一起清，后连上的 MCP 工具要等 Agent 重建才可见。
+        """
+        self._cache = None
+
     # ------------------------------------------------------------------
     def _trace_tool(self, name: str, args: Dict[str, Any], res: ToolResult,
                     wall_s: float, **extra: Any) -> None:
@@ -308,6 +339,9 @@ class _ToolDispatcher:
                 ok=bool(res.success), out_len=len(res.output or ""),
                 error=(res.error or "")[:200],
                 args=_brief_tool_args(args), **extra)
+            self.agent._trace.stage(
+                "tool", name=name, wall_s=round(wall_s, 3),
+                ok=bool(res.success), **extra)
         except Exception:
             pass
 
@@ -322,6 +356,10 @@ class _ToolDispatcher:
         agent = self.agent
         results: Dict[int, ToolResult] = {}
         parallel_jobs: List[Tuple[int, str, Dict[str, Any]]] = []
+        try:
+            from .rsi import decide_rules as _decide_rules
+        except Exception:  # pragma: no cover - RSI 未安装时规则治理降级为空
+            _decide_rules = None
 
         for idx, tc in enumerate(tool_calls):
             name, args = tc.name, tc.args
@@ -347,6 +385,34 @@ class _ToolDispatcher:
                 results[idx] = res
                 continue
 
+            # 内核按预算/lite 模式"停用"的工具必须在执行层也拦住，否则模型
+            # 凭旧记忆硬调用仍会真实执行。schema 缓存过期时先刷新一次。
+            try:
+                allowed = {(s.get("function") or {}).get("name")
+                           for s in agent.kernel.schemas()}
+            except Exception:
+                allowed = set()
+            if agent.tools.get(name) is not None and name not in allowed:
+                try:
+                    agent.kernel.invalidate_schemas()
+                    allowed = {(s.get("function") or {}).get("name")
+                               for s in agent.kernel.schemas()}
+                except Exception:
+                    pass
+            legacy_facade = str(getattr(agent.tools.get(name), "_facade", "") or "")
+            if allowed and name not in allowed and legacy_facade not in allowed:
+                agent.callbacks.on_tool_start(name, args)
+                res = ToolResult(
+                    False,
+                    error=(f"Tool '{name}' is not available in the current "
+                           "tool schema (lite mode or schema budget); "
+                           "it was not executed."))
+                agent.callbacks.on_tool_end(name, res)
+                self._trace_tool(name, args, res, 0.0,
+                                 skipped="not_in_schema")
+                results[idx] = res
+                continue
+
             tool = agent.tools.get(name)
             if tool is None:
                 agent.callbacks.on_tool_start(name, args)
@@ -356,8 +422,35 @@ class _ToolDispatcher:
                 results[idx] = res
                 continue
 
-            if tool.should_confirm(args):
+            # harness rules 硬动作：deny / require_confirm / rewrite 在
+            # dispatcher 强制执行，不再只是工具结果里的软提示。
+            rule_cmd = str(args.get("command") or args.get("code") or "")
+            matched_rules = []
+            if _decide_rules is not None:
+                try:
+                    matched_rules = _decide_rules(
+                        agent.config.workspace, name, rule_cmd) or []
+                except Exception:
+                    matched_rules = []
+            deny_rule = next((r for r in matched_rules
+                              if getattr(r, "action", "") == "deny"), None)
+            if deny_rule is not None:
+                agent.callbacks.on_tool_start(name, args)
+                res = ToolResult(False, error=(
+                    f"Denied by harness rule: {getattr(deny_rule, 'append_hint', '')}"))
+                agent.callbacks.on_tool_end(name, res)
+                self._trace_tool(name, args, res, 0.0, skipped="rule_denied")
+                results[idx] = res
+                continue
+            for rule in matched_rules:
+                if getattr(rule, "action", "") == "rewrite":
+                    args = {**args, **getattr(rule, "rewrite", {})}
+            force_confirm = any(getattr(r, "action", "") == "require_confirm"
+                                for r in matched_rules)
+            needs_confirm = bool(force_confirm or tool.should_confirm(args))
+            if needs_confirm:
                 confirm_msg = agent._confirm_message(name, args)
+                confirmed_hash = _args_hash(args)
                 if not agent.callbacks.confirm(confirm_msg):
                     agent._log(f"[tool] {name} DENIED by user")
                     res = ToolResult(False, error=f"User denied {name} ({confirm_msg})")
@@ -368,6 +461,16 @@ class _ToolDispatcher:
                     # 结果与该契约冲突，已撤回。
                     agent.callbacks.on_tool_end(name, res)
                     self._trace_tool(name, args, res, 0.0, skipped="denied")
+                    results[idx] = res
+                    continue
+                if _args_hash(args) != confirmed_hash:
+                    agent.callbacks.on_tool_start(name, args)
+                    res = ToolResult(False, error=(
+                        "Tool arguments changed after confirmation; "
+                        "execution blocked to avoid TOCTOU"))
+                    agent.callbacks.on_tool_end(name, res)
+                    self._trace_tool(name, args, res, 0.0,
+                                     skipped="confirm_toctou")
                     results[idx] = res
                     continue
                 agent.callbacks.on_tool_start(name, args)
@@ -633,6 +736,9 @@ class Agent:
         # MCP 后台连接就绪后失效内核 schema 缓存：MCP 工具并入注册表后，
         # 下一轮 run 下发的 schema 才包含它们（lite 模式不含 MCP，不受影响）。
         def _on_mcp_tools_changed() -> None:
+            # 内核缓存与 dispatcher 缓存是两层：只清前者，重新拉取时仍会命中
+            # 后者的旧列表，MCP 工具要等 Agent 重建才可见。
+            self.dispatcher.invalidate()
             self.kernel.invalidate_schemas()
             self._log("[mcp] 后台连接完成，工具已并入（下一轮生效）")
         self.tools.on_mcp_tools_changed = _on_mcp_tools_changed
@@ -759,6 +865,12 @@ class Agent:
         self._harness_delta = ""
         # 会话历史清空 → 本地后端的跨轮 KV 缓存对应的 token 序列彻底作废。
         self.invalidate_kv_cache()
+        # 用户主动清空对话：旧快照不能再恢复，否则会把已清掉的历史带回来。
+        try:
+            os.remove(os.path.join(self.config.workspace, ".agent",
+                                   "session_snapshot.json"))
+        except OSError:
+            pass
 
     # ------------------------------------------------------------------
     # max_iterations：始终以 config 为唯一真源
@@ -1437,6 +1549,9 @@ class Agent:
                              ).hexdigest()[:12],
                              config=_trace_config_snapshot(self.config),
                              simple=bool(KernelLoop._is_simple_input(user_input)))
+            self._trace.stage(
+                "prefill", input_len=len(user_input or ""),
+                system_chars=len(getattr(self, "_pinned_system_prompt", "") or ""))
         except Exception:
             pass
         # 新用户回合：清空上一回合的技能检索记录（技能加载前判定按用户回合
@@ -1717,6 +1832,7 @@ class Agent:
                     wall_s=round(time.monotonic() - _t_run0, 2),
                     text_len=len(text or ""),
                     plan_open=len(self.session.plan_open_steps()),
+                    trace_dropped=int(getattr(self._trace, "dropped", 0) or 0),
                 )
             except Exception:
                 pass
@@ -1743,7 +1859,10 @@ class Agent:
             return False
         ok = self.session.restore(data)
         if ok:
-            self._log("[session] 已从快照恢复计划/工作记忆/最近原文")
+            # 历史 token 序列变了：本地后端必须丢弃旧 KV 前缀，否则会续错上下文。
+            self.invalidate_kv_cache()
+            self._pinned_system_prompt = None
+            self._log("[session] 已从快照恢复计划/工作记忆/最近原文（KV 已失效）")
         return ok
 
     def _fire_finished_hook(self, text: str, allow_memory: bool = True) -> None:
@@ -2280,21 +2399,74 @@ class Agent:
         def _cfg_copy():
             return copy.copy(self.config)
 
+        cancel_checker = getattr(self.callbacks, "is_cancelled", None)
+        if not callable(cancel_checker):
+            cancel_checker = None
         self.rsi_manager = RSIManager(
             self.config.workspace,
-            executor=agent_adapter.make_executor(lambda: self.llm, _cfg_copy),
+            executor=agent_adapter.make_executor(
+                lambda: self.llm, _cfg_copy, cancel_checker=cancel_checker),
             editor=agent_adapter.make_editor(
                 lambda: self.llm, _cfg_copy,
                 max_iterations=int(getattr(self.config,
-                                           "rsi_editor_max_iterations", 30) or 30)),
-            selector=agent_adapter.make_selector(lambda: self.llm, _cfg_copy),
+                                           "rsi_editor_max_iterations", 30) or 30),
+                cancel_checker=cancel_checker),
+            selector=agent_adapter.make_selector(
+                lambda: self.llm, _cfg_copy, cancel_checker=cancel_checker),
             mode=self.rsi_config_mode,
             k=int(getattr(self.config, "rsi_k", 1) or 1),
             auto_max_per_day=int(getattr(
                 self.config, "rsi_auto_max_per_day", 3) or 3),
-            trace_enabled=bool(getattr(self.config, "trace_enabled", True)))
+            token_budget=int(getattr(self.config, "rsi_token_budget", 0) or 0),
+            wall_budget_s=float(getattr(self.config, "rsi_wall_budget_s", 0) or 0),
+            trace_enabled=bool(getattr(self.config, "trace_enabled", True)),
+            cancel_checker=cancel_checker,
+            holdout_tasks=list(getattr(self.config, "rsi_holdout_tasks", []) or []))
         self._log(f"[rsi] manager ready (mode={self.rsi_config_mode}, "
                   f"k={getattr(self.config, 'rsi_k', 1)})")
+
+    def harness_history(self, limit: int = 20) -> List[Dict[str, str]]:
+        """harness 变更历史（供 UI 展示「改了什么/为什么」）。
+
+        RSI 未启用时仍可读 git/备份历史——历史是磁盘事实，与当前是否开启
+        RSI 无关；只有回滚需要 manager 的存在（一致性校验与技能镜像）。
+        """
+        from .rsi import surface as _surface
+        from .rsi.rsi_manager import harness_history as _history
+        root = _surface.harness_dir(str(self.config.workspace))
+        try:
+            return _history(root, limit=limit)
+        except Exception as e:  # pragma: no cover - 历史读取失败不影响主流程
+            self._log(f"[rsi] 读取 harness 历史失败: {e}")
+            return []
+
+    def harness_diff(self, target: str = "") -> str:
+        """查看 harness 当前内容与某历史版本的 diff（只读）。"""
+        from .rsi import surface as _surface
+        from .rsi.rsi_manager import harness_diff as _diff
+        try:
+            root = _surface.harness_dir(str(self.config.workspace))
+            return _diff(root, target)
+        except Exception as e:
+            return f"读取 diff 失败: {e}"
+
+    def harness_rollback(self, target: str = "") -> str:
+        """回滚 harness（空 = 上一个版本）；返回结果说明或错误文本。"""
+        from .rsi import surface as _surface
+        from .rsi.rsi_manager import rollback_harness
+        root = _surface.harness_dir(str(self.config.workspace))
+        try:
+            result = rollback_harness(
+                root, Path(self.config.workspace), target=target)
+        except Exception as e:
+            return f"回滚失败: {e}"
+        self._note_harness_rollback()
+        self._log(f"[rsi] {result}")
+        return result
+
+    def _note_harness_rollback(self) -> None:
+        """回滚已改磁盘：会话内已 pin 的系统提示无法热更，用增量提示模型。"""
+        self._harness_delta = "harness 已回滚；后续决策请按回滚后的内容执行。"
 
     def rsi_improve(self, task_text: str = "", mode: str = "") -> str:
         """用户显式指令触发的改进：对当前/给定任务跑一次完整双层递归。
@@ -2371,20 +2543,89 @@ class Agent:
         # 仅当 config.memory_system_enabled=True 时注入；默认关闭，避免 L0/L1
         # 长期常驻占用上下文预算。关闭时用不含记忆段的 SYSTEM_PROMPT_BASE，
         # 记忆工具仍可用（按需物化/回执，见 tools/checkpoint.py）。
+        parts: List[str] = []
         if bool(getattr(self.config, "memory_system_enabled", False)):
-            base = SYSTEM_PROMPT + "\n\n" + memory_system_block(
-                self._memory_layout)
+            parts.append(SYSTEM_PROMPT)
+            block = memory_system_block(self._memory_layout)
+            sop, sep, l1 = block.partition("\n\n---\n")
+            if len(l1) > _MAX_L1_INDEX_CHARS:
+                # L1 是索引不是正文：超出后截断并指向全文，避免它随会话增长
+                # 把 harness 与历史预算一起挤掉。
+                l1 = (l1[:_MAX_L1_INDEX_CHARS]
+                      + "\n…（L1 索引已截断，完整内容见 memory/L1_INDEX.md）")
+            parts.append(sop + (sep + l1 if l1 else ""))
         else:
-            base = SYSTEM_PROMPT_BASE
+            parts.append(SYSTEM_PROMPT_BASE)
 
-        # RSI 可编辑面（P0 基础改造）：harness 目录常驻文件
-        # （systemprompt/guardrails/tool_guidance）追加进系统提示。
-        # 目录缺失/为空时原样返回——行为与未启用 RSI 时完全一致。
+        # RSI 可编辑面：harness 目录常驻文件按**优先级**并入系统提示。
+        # 顺序固定为 guardrails → systemprompt → tool_guidance：预算不足时
+        # 先牺牲工具指引，安全约束最后才动。``harness_workspace`` 供委派
+        # 子代理用——子代理工作区是 scratch 子目录，但治理面应继承父会话。
         try:
-            from .harness_loader import merge_system_prompt
-            base = merge_system_prompt(base, self.config.workspace)
+            from .harness_loader import harness_parts
+            hparts = harness_parts(
+                getattr(self.config, "harness_workspace", "")
+                or self.config.workspace)
         except Exception:  # pragma: no cover - harness 加载失败不影响主流程
-            pass
+            hparts = {}
+        hparts = dict(hparts)
+        directives: Dict[str, Dict[str, str]] = {}
+        try:
+            raw_directives = hparts.pop("__directives__", "")
+            if raw_directives:
+                directives = json.loads(raw_directives)
+        except Exception:
+            directives = {}
+        base_directive = directives.get("base") or {}
+        mem_directive = directives.get("memory") or {}
+        if base_directive:
+            rest = parts[1:] if parts and getattr(
+                self.config, "memory_system_enabled", False) else []
+            if base_directive.get("action") == "disable":
+                parts = rest
+            elif base_directive.get("action") == "replace":
+                parts = [base_directive.get("body", "")] + rest
+        if mem_directive:
+            if getattr(self.config, "memory_system_enabled", False):
+                if mem_directive.get("action") == "disable":
+                    parts = parts[:1]
+                elif mem_directive.get("action") == "replace":
+                    parts = [parts[0], mem_directive.get("body", "")] if parts \
+                        else [mem_directive.get("body", "")]
+            elif mem_directive.get("action") == "replace":
+                parts = parts + [mem_directive.get("body", "")]
+
+        cap = self._resident_prompt_cap()
+        prompt = parts[0]
+        for block in parts[1:]:
+            prompt = self._append_system_block(prompt, block, cap)
+        if hparts:
+            prompt = self._append_system_block(
+                prompt, "# Harness（可编辑面常驻内容，见 workspace/harness/）",
+                cap)
+            for name in _HARNESS_PRIORITY:
+                text = hparts.get(name, "")
+                if not text:
+                    continue
+                before = prompt
+                prompt = self._append_system_block(
+                    prompt, f"## {name}\n{text}", cap)
+                if prompt == before:
+                    self._log(f"[harness] 系统提示预算已满，跳过 {name}")
+        if _estimate_tokens(prompt) > cap:
+            # 兜底：_estimate_tokens 带校准系数且 CJK 密度与 ASCII 不同，
+            # 逐段拼接后仍可能溢出。二分出能放进 cap 的最长前缀（含截断说明）。
+            note = "\n…（系统提示已按上下文预算截断）"
+            budget = cap - _estimate_tokens(note)
+            lo, hi = 0, len(prompt)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _estimate_tokens(prompt[:mid]) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            prompt = (prompt[:lo] + note)
+            self._log("[harness] 系统提示超预算，已硬截断")
 
         # 注意：工作记忆 / 当天事实 / 匹配技能 / 知识库状态等「每轮易变」内容一律
         # 不进系统提示，改由 volatile_context() 注入用户消息（见 kernel/loop.py）。
@@ -2393,8 +2634,44 @@ class Agent:
         # 每轮退回全量预填充（十几秒）。系统提示恒定后，多轮可稳定命中缓存，而
         # 模型每轮仍能在用户消息里看到这些即时上下文。
 
-        self._pinned_system_prompt = base
-        return base
+        self._pinned_system_prompt = prompt
+        return prompt
+
+    def _resident_prompt_cap(self) -> int:
+        """系统提示的 token 上限：system 配额的 80%，给 volatile 注入留 20%。"""
+        try:
+            return max(1, int(self._budget.quota.system
+                              * _SYSTEM_PROMPT_BUDGET_RATIO))
+        except Exception:  # pragma: no cover - 预算异常时退回保守值
+            return 4000
+
+    def _append_system_block(self, current: str, block: str,
+                             cap: int) -> str:
+        """把一段注入拼进系统提示；放不下时截断该段而不是整体丢弃。"""
+        if not block:
+            return current
+        sep = "\n\n"
+        room = cap - _estimate_tokens(current + sep)
+        # chars_for 有 200 字符下限（供压缩器用）；余量太小时宁可整段跳过，
+        # 也不要为了一小截工具指引把提示顶出预算。
+        if room < 32:
+            return current
+        if _estimate_tokens(block) <= room:
+            return current + sep + block
+        # 二分出「估算不超 room」的最长前缀：chars_for 的固定 3 字符/token
+        # 换算对 ASCII 偏保守，逐段累积会留下残余空间，让后面的低价值段
+        # （tool_guidance）还能挤进来一小截。
+        lo, hi = 0, len(block)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if _estimate_tokens(block[:mid]) <= room:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo <= 0:
+            return current
+        return (current + sep + block[:lo]
+                + "\n…（已按上下文预算截断）")
 
     def _invalidate_prompt_cache(self) -> None:
         """L1 索引被同步更新后：**不重拼系统提示**，只记录增量。

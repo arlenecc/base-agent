@@ -19,6 +19,44 @@ from . import surface
 from .replay import RunView, contrast
 from .surface import Tree
 
+# 交付物复制上限：防止一个回放把整个工作区塞进证据树。
+_MAX_ARTIFACT_BYTES = 256_000
+
+
+def _copy_artifacts(run: RunView, dest: Path) -> List[str]:
+    """把回放产出的工件内容复制进证据目录（只复制声明过的相对路径）。"""
+    cloned: List[str] = []
+    ws_root = (run.run_dir / "ws").resolve()
+    out_root = dest.resolve()
+    for rel in run.artifacts or ():
+        rel_path = Path(str(rel))
+        if rel_path.is_absolute():
+            continue
+        src = (ws_root / rel_path).resolve()
+        try:
+            src.relative_to(ws_root)
+        except ValueError:
+            continue
+        if not src.is_file():
+            continue
+        target = out_root / rel_path
+        try:
+            target.resolve().relative_to(out_root)
+        except ValueError:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if src.stat().st_size > _MAX_ARTIFACT_BYTES:
+                target.write_text(
+                    f"(artifact omitted: exceeds {_MAX_ARTIFACT_BYTES} bytes)\n",
+                    encoding="utf-8")
+            else:
+                shutil.copy2(src, target)
+            cloned.append(str(rel_path))
+        except OSError:
+            continue
+    return cloned
+
 
 @dataclass
 class ContextTree:
@@ -136,8 +174,9 @@ def build(dest: Path, task_id: str, task_text: str, rollouts: Sequence[RunView],
         d = dest / "deliverables" / r.label
         d.mkdir(parents=True, exist_ok=True)
         (d / "answer.md").write_text(r.answer or "(no final answer)", encoding="utf-8")
+        copied = _copy_artifacts(r, d / "artifacts")
         (d / "artifacts.txt").write_text(
-            "\n".join(r.artifacts) or "(no file artifacts)", encoding="utf-8")
+            "\n".join(copied) or "(no file artifacts)", encoding="utf-8")
         if reference is not None and r.label != reference.label:
             (d / "contrast.md").write_text(contrast(reference, r), encoding="utf-8")
         got_d.append(r.label)

@@ -1315,6 +1315,47 @@ def test_context_length_error_is_not_retried(config, recording_callbacks, monkey
     assert mock.calls == 1
 
 
+def test_tool_absent_from_current_schema_is_not_executed(config, recording_callbacks):
+    """schema 预算/lite 模式停用的工具，即使被硬调用也不能执行。"""
+    class BlockedTool:
+        name = "blocked_tool"
+        description = "not in schema"
+        parameters = {"type": "object", "properties": {}}
+        destructive = False
+
+        def bind(self, config, registry):
+            pass
+
+        def should_confirm(self, args):
+            return False
+
+        def schema(self):
+            return {"type": "function", "function": {
+                "name": self.name, "description": self.description,
+                "parameters": self.parameters}}
+
+        def run(self):
+            raise AssertionError("被 schema 停用的工具不应执行")
+
+    tc = [{"id": "c1", "function": {"name": "blocked_tool",
+                                    "arguments": "{}"}}]
+    mock = MockLLM([
+        [_evt("done", tool_calls=tc, usage={"total_tokens": 5})],
+        [_evt("content", "done"), _evt("done", usage={"total_tokens": 5})],
+    ])
+    agent = Agent(llm=mock, config=config, callbacks=recording_callbacks)
+    agent.tools._tools["blocked_tool"] = BlockedTool()
+    # 模拟 schema 预算已把该工具剔除，但注册表里仍存在。
+    agent.kernel._schemas = [{"function": {"name": "other_tool"}}]
+    agent.kernel._lite_schemas = None
+    answer = agent.run("call blocked tool")
+    assert answer == "done"
+    blocked_results = [r for n, r in recording_callbacks.tool_ends
+                       if n == "blocked_tool"]
+    assert blocked_results and not blocked_results[0].success
+    assert "not available" in blocked_results[0].error
+
+
 class SlowReadTool:
     """只读的慢工具，用于验证并发执行。"""
 
@@ -1722,3 +1763,103 @@ def test_user_guidance_and_completed_plan_are_tracked(config, recording_callback
     assert agent.session.working.get(PLAN_CREATED_STEPS_KEY) is None
     ok, _ = _skill_learning_eligible(agent.session)
     assert ok
+
+
+def test_mcp_late_tools_visible_after_invalidation(config, recording_callbacks):
+    """MCP 后台注册晚于首次取 schema 时，下一轮必须能看到新工具。
+
+    dispatcher 与内核各有一层缓存：只清内核那层，重新拉取仍会命中 dispatcher
+    的旧列表，MCP 工具只能等 Agent 重建才生效。
+    """
+    from agent.tools import Tool, ToolResult
+
+    class _DemoTool(Tool):
+        name = "mcp_demo"
+        description = "演示用 MCP 工具"
+        parameters = {"type": "object", "properties": {}}
+
+        def run(self, **kwargs):
+            return ToolResult(True, output="ok")
+
+    agent = Agent(llm=MockLLM([]), config=config,
+                  callbacks=recording_callbacks)
+    first = agent.kernel.schemas()          # 模拟用户已对话过，两层缓存就位
+    assert all(s["function"]["name"] != "mcp_demo" for s in first)
+
+    demo = _DemoTool()
+    agent.tools._tools["mcp_demo"] = demo
+    agent.tools.on_mcp_tools_changed()      # MCP 握手完成
+
+    names = [s["function"]["name"] for s in agent.kernel.schemas()]
+    assert "mcp_demo" in names
+
+
+def test_delegate_child_governance_config(config, recording_callbacks,
+                                          monkeypatch):
+    """委派子代理必须继承父 harness、关闭 RSI/长期记忆，并只读父工作区。"""
+    from types import SimpleNamespace
+
+    from agent.tools import delegate_tool
+
+    captured = {}
+
+    class _FakeChild:
+        def __init__(self, llm, config, callbacks, tool_registry=None):
+            captured["cfg"] = config
+            captured["registry"] = tool_registry
+
+        def run(self, task):
+            return "子任务完成"
+
+        def close(self):
+            pass
+
+    class _FakeRegistry:
+        def __init__(self, **kwargs):
+            captured["registry_kwargs"] = kwargs
+
+    monkeypatch.setattr("agent.agent.Agent", _FakeChild)
+    monkeypatch.setattr(delegate_tool, "ToolRegistry", _FakeRegistry)
+
+    parent = SimpleNamespace(config=config, llm=MockLLM([]),
+                             callbacks=recording_callbacks)
+    factory = delegate_tool.make_delegate_factory(parent)
+    res = factory("调查一下", "sub1")
+
+    cfg = captured["cfg"]
+    assert res.success
+    assert cfg.rsi_mode == "off"
+    assert cfg.memory_system_enabled is False
+    assert cfg.harness_workspace == config.workspace
+    assert config.workspace in cfg.extra_read_roots
+    assert cfg.workspace.startswith(
+        os.path.join(config.workspace, ".delegate"))
+    # 子代理工具面不再包含在 scratch 里必然为空的记忆/技能工具
+    allow = captured["registry_kwargs"]["only"]
+    assert "long_memory" not in allow and "skill_tools" not in allow
+
+
+def test_system_prompt_budget_keeps_guardrails_first(config,
+                                                    recording_callbacks):
+    """系统提示总闸：超预算时先裁工具指引，guardrails 优先保留。"""
+    from agent.agent import _estimate_tokens
+
+    config.memory_system_enabled = True
+    hroot = os.path.join(config.workspace, "harness")
+    os.makedirs(hroot, exist_ok=True)
+    with open(os.path.join(hroot, "guardrails.md"), "w") as f:
+        f.write("GUARDRAIL_SAFETY " * 100)
+    with open(os.path.join(hroot, "systemprompt.md"), "w") as f:
+        f.write("SYSPROMPT_MARK " * 800)
+    with open(os.path.join(hroot, "tool_guidance.md"), "w") as f:
+        f.write("TOOL_GUIDANCE_MARK " * 800)
+
+    agent = Agent(llm=MockLLM([]), config=config,
+                  callbacks=recording_callbacks)
+    prompt = agent._system_prompt()
+    cap = agent._resident_prompt_cap()
+
+    assert _estimate_tokens(prompt) <= cap
+    assert "GUARDRAIL_SAFETY" in prompt          # 安全约束优先保留
+    # 工具指引最先被牺牲：最多只剩被截断的一小段，而不是完整 800 次重复。
+    assert prompt.count("TOOL_GUIDANCE_MARK") < 10

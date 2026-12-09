@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -106,22 +107,37 @@ def read_tree(root: Path) -> Tree:
 
 
 def write_tree(root: Path, tree: Tree) -> Path:
-    """物化一个 harness 树。可编辑文件先清空再写入（省略即删除），
-    面上之外的文件保留不动。"""
+    """物化 harness 树：先在同级暂存区写全量文件，再一次性替换可编辑面。
+
+    省略即继承/删除；面上之外的文件保留不动。暂存区与 root 同一父目录，
+    os.replace 为原子操作，避免中途异常留下半截提示词/规则。
+    """
     root.mkdir(parents=True, exist_ok=True)
-    for p in sorted(root.rglob("*"), reverse=True):
-        if not p.is_file():
-            continue
-        rel = str(p.relative_to(root)).replace("\\", "/")
-        if is_allowed(rel):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-    for rel, content in tree.items():
-        dest = root / normalize_rel(rel)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(content, encoding="utf-8")
+    staged: Dict[str, Path] = {}
+    staging = Path(tempfile.mkdtemp(prefix=".rsi-write-", dir=str(root.parent)))
+    try:
+        for rel, content in tree.items():
+            normal = normalize_rel(rel)
+            p = staging / normal
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            staged[normal] = p
+        # 先删掉将被省略的可编辑文件，再原子移入新内容。
+        for p in sorted(root.rglob("*"), reverse=True):
+            if not p.is_file():
+                continue
+            rel = str(p.relative_to(root)).replace("\\", "/")
+            if is_allowed(rel) and rel not in staged:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        for rel, src in staged.items():
+            dest = root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dest)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return root
 
 
@@ -234,7 +250,12 @@ def _check_rules_json(src: str, errs: List[str]) -> None:
         then = r["then"]
         if not isinstance(then, dict) or not str(then.get("append_hint", "")).strip():
             errs.append(f"rules.json: rule[{i}].then.append_hint is required "
-                        f"(hint 必须是纯文本提示，规则引擎不执行任何代码)")
+                        f"(hint 必须是纯文本提示；硬动作需同时给出说明)")
+        action = str(then.get("action", "hint") or "hint").strip().lower()
+        if action not in ("hint", "deny", "require_confirm", "rewrite"):
+            errs.append(f"rules.json: rule[{i}].then.action invalid: {action}")
+        if action == "rewrite" and not isinstance(then.get("rewrite"), dict):
+            errs.append(f"rules.json: rule[{i}].then.rewrite must be an object")
 
 
 def validate(tree: Tree, *, auto_trigger: bool = True) -> Dict[str, int]:
@@ -308,7 +329,7 @@ def ensure_harness_dir(workspace: str) -> Path:
             "- `scripts/<name>.py`：确定性脚本\n"
             "- `rules.json`：声明式中间件规则（错误签名提示等，不执行任意代码）\n"
             "- `improve/<stage>.md`：改进流程自身的阶段提示（P4）\n\n"
-            "改动默认经用户确认后生效；`git` 提交历史可回退。\n"),
+            "改动采纳后自动写回；`git` 提交历史与 `.bak-*` 备份可回退。\n"),
         "systemprompt.md": "",
         "guardrails.md": "",
         "tool_guidance.md": "",

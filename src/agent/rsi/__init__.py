@@ -14,11 +14,11 @@ from . import (  # noqa: F401
     replay, rsi_manager, rules, runner, selection, surface,
 )
 from .rsi_manager import ImprovementOutcome, RSIManager  # noqa: F401
-from .rules import apply_rule_hints, get_rules  # noqa: F401
+from .rules import apply_rule_hints, decide_rules, get_rules  # noqa: F401
 from .surface import ensure_harness_dir, harness_dir, read_tree, write_tree  # noqa: F401
 
 __all__ = [
     "RSIManager", "ImprovementOutcome",
-    "apply_rule_hints", "get_rules",
+    "apply_rule_hints", "decide_rules", "get_rules",
     "ensure_harness_dir", "harness_dir", "read_tree", "write_tree",
 ]

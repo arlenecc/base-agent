@@ -96,12 +96,18 @@ def reflect(*, task_id: str, work_dir: Path, harness_dir: Path,
 
 
 def update_library(lib: Library, *, task_id: str, adopted_tree: Tree,
-                   adopted_label: str, why: str, reflection: Reflection) -> Optional[Path]:
-    """反思结果入库。经验不完整 → 不入库（返回 None，不报错）。"""
+                   adopted_label: str, why: str, reflection: Reflection,
+                   rollouts: Optional[Sequence[RunView]] = None) -> Optional[Path]:
+    """反思结果入库。经验不完整/证据锚点不可回查 → 不入库。"""
     if not reflection.ok:
         return None
     exp = dict(reflection.experience)
     if reflection.edits:
         exp["edits"] = reflection.edits
+    parts: List[str] = []
+    for rv in rollouts or ():
+        parts.append(f"roll:{rv.label}")
+        parts.append(rv.trajectory or "")
+        parts.extend(str(e) for e in (rv.events or []))
     return lib.add(task_id, adopted_tree, label=adopted_label, why=why,
-                   experience=exp)
+                   experience=exp, evidence_text="\n".join(parts))

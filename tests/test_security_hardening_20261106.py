@@ -120,6 +120,40 @@ def test_confirm_message_scheduled_code_and_prompt_show_full_content(cfg):
     assert prompt in msg
 
 
+def test_code_run_isolated_does_not_inherit_api_keys(monkeypatch, cfg):
+    """isolated 子进程必须走 tool_env，不能把主进程密钥透传给模型代码。"""
+    from agent.tools.base import ToolRegistry
+
+    monkeypatch.setenv("CODEBUDDY_API_KEY", "should-not-leak")
+    reg = ToolRegistry(config=cfg, callbacks=None)
+    res = reg.execute("code_run", {
+        "code": "import os; print('LEAK' if 'CODEBUDDY_API_KEY' in os.environ else 'CLEAN')",
+        "isolated": True,
+    })
+    assert res.success and "CLEAN" in str(res.output)
+    assert "LEAK" not in str(res.output)
+
+
+def test_tool_env_preserves_sandbox_relay_vars():
+    """脱敏不能剔除沙箱/IDE 中继变量，否则所有 shell 命令都会失败。"""
+    from agent.tools.proc_env import tool_env
+
+    env = tool_env({
+        "OPENAI_API_KEY": "secret",
+        "CODEBUDDY_API_KEY": "also-secret",
+        "SANDBOX_TOKEN": "also-secret",
+        "CODEBUDDY_SANDBOX_BROKER_SESSION_ID": "relay",
+        "SANDBOX_IPC_TRACE_SESSION": "trace",
+        "HTTPS_PROXY": "http://proxy:8080",
+    })
+    assert "OPENAI_API_KEY" not in env
+    assert "CODEBUDDY_API_KEY" not in env
+    assert "SANDBOX_TOKEN" not in env
+    assert env["CODEBUDDY_SANDBOX_BROKER_SESSION_ID"] == "relay"
+    assert env["SANDBOX_IPC_TRACE_SESSION"] == "trace"
+    assert env["HTTPS_PROXY"] == "http://proxy:8080"
+
+
 def test_same_origin_subfetch_still_blocks_loopback():
     """同源不等于安全：公网页里的 localhost 子请求不得绕过 SSRF 防护。"""
     from agent.tools.web import _sub_fetch_allowed

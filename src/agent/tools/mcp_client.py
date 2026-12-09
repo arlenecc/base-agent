@@ -51,10 +51,11 @@ _MCP_SAFE_ENV = (
 # tools/call 的下限超时（秒）。握手/枚举用实例的 timeout（默认 30s）足够，
 # 但工具调用本身可能是构建、批量处理、爬取等长任务——共用 30s 会让长任务
 # 必然超时。fastmcp 的 Client 有全局 timeout，这里显式按调用覆盖。
-# 单次工具调用上限：旧实现强制 max(self.timeout, 300)，一次卡住的 MCP
-# 调用能占后台线程 5 分钟。现在尊重配置值并封顶 120s。
+# 单次工具调用：默认至少 30s，硬上限 120s（可用环境变量放宽，供长任务部署）。
+# 旧实现强制 min 300s，一次卡住的调用能占后台线程 5 分钟。
 _TOOL_CALL_TIMEOUT = 30.0
-_MAX_TOOL_CALL_TIMEOUT = 120.0
+_MAX_TOOL_CALL_TIMEOUT = float(
+    os.environ.get("BASE_AGENT_MCP_MAX_CALL_TIMEOUT_S", "120") or 120)
 
 # 关闭上下文的超时（秒）。挂起的 stdio server 不应让 stop() 无限期阻塞。
 _CLOSE_TIMEOUT = 5.0
@@ -605,6 +606,7 @@ class MCPClient:
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> str:
         """调用工具并返回文本内容（200K 截断；isError → MCPError）。"""
+        # 默认 30s；显式配置可以放宽，但受硬上限约束（可环境变量覆盖）。
         call_timeout = max(_TOOL_CALL_TIMEOUT,
                            min(float(self.timeout), _MAX_TOOL_CALL_TIMEOUT))
         result = self._rpc(

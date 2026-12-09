@@ -1,11 +1,13 @@
 """Web tools: web_scan (fetch + extract text) and webexec_js (browser control)."""
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import os
 import re
 import socket
+import threading
 import time
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
@@ -93,6 +95,32 @@ def _check_initial_url(url: str, allow_private: bool):
     return None
 
 
+_DNS_CACHE_TTL = 60.0
+_DNS_CACHE: dict = {}
+_DNS_LOCK = threading.Lock()
+
+
+def _resolve_host(host: str, timeout: float = 2.0):
+    """带超时的 DNS 解析 + 短期缓存（防慢 DNS 阻塞与反复解析）。"""
+    now = time.monotonic()
+    with _DNS_LOCK:
+        hit = _DNS_CACHE.get(host)
+        if hit and hit[0] > now:
+            return hit[1]
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        infos = pool.submit(socket.getaddrinfo, host, None).result(timeout)
+    except Exception:
+        infos = []
+    finally:
+        pool.shutdown(wait=False)
+    with _DNS_LOCK:
+        _DNS_CACHE[host] = (now + _DNS_CACHE_TTL, infos)
+        if len(_DNS_CACHE) > 256:
+            _DNS_CACHE.clear()
+    return infos
+
+
 def _is_blocked_host(host: str, unresolvable_is_blocked: bool = True) -> bool:
     """主机是否落在应拦截的网段（SSRF 防护）。
 
@@ -106,10 +134,9 @@ def _is_blocked_host(host: str, unresolvable_is_blocked: bool = True) -> bool:
     """
     if not host:
         return True
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except Exception:
-        return unresolvable_is_blocked  # 解析不了：初始 URL 放行，重定向目标拦截
+    infos = _resolve_host(host)
+    if not infos:
+        return unresolvable_is_blocked  # 解析不了/超时：初始 URL 放行，重定向目标拦截
     for info in infos:
         ip_str = info[4][0]
         try:

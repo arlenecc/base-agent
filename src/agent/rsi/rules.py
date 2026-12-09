@@ -26,6 +26,7 @@ from . import surface
 # 规则条数/提示长度上限（surface.validate 也校验，这里运行时兜底）
 _MAX_RULES = 20
 _MAX_HINT = 400
+_MAX_PATTERN = 200  # LLM 生成的正则长度上限，降低灾难性回溯面
 
 
 @dataclass
@@ -34,10 +35,18 @@ class Rule:
     error_re: Optional[re.Pattern] = None
     tool: str = ""
     append_hint: str = ""
+    action: str = "hint"          # hint | deny | require_confirm | rewrite
+    rewrite: Dict = field(default_factory=dict)
+    exit_code: Optional[int] = None
+    exit_code_nonzero: bool = False
 
     def match(self, tool: str, command: str, stdout: str, stderr: str,
               exit_code: Optional[int]) -> bool:
         if self.tool and self.tool != tool:
+            return False
+        if self.exit_code is not None and exit_code != self.exit_code:
+            return False
+        if self.exit_code_nonzero and not (exit_code or 0):
             return False
         if self.command_re and not self.command_re.search(command or ""):
             return False
@@ -67,6 +76,19 @@ class Rules:
                 continue
         return out
 
+    def decide(self, tool: str, command: str) -> List[Rule]:
+        """dispatch 前匹配的非 hint 动作（按规则顺序，全部执行）。"""
+        out: List[Rule] = []
+        for r in self.rules:
+            if r.action == "hint":
+                continue
+            try:
+                if r.match(tool, command, "", "", None):
+                    out.append(r)
+            except re.error:
+                continue
+        return out
+
 
 def parse_rules(src: str) -> Rules:
     """解析 rules.json 文本。非法/超限规则静默丢弃（规则是增强不是红线）。"""
@@ -85,14 +107,37 @@ def parse_rules(src: str) -> Rules:
         hint = str(then.get("append_hint", "") or "").strip()[:_MAX_HINT]
         if not hint:
             continue
+        patterns = {}
+        too_long = False
+        for key in ("command_re", "error_re"):
+            raw = str(when.get(key, "") or "")
+            if len(raw) > _MAX_PATTERN:
+                too_long = True
+                break
+            patterns[key] = re.compile(raw, re.I) if raw else None
+        if too_long:
+            continue
+        action = str(then.get("action", "hint") or "hint").strip().lower()
+        if action not in ("hint", "deny", "require_confirm", "rewrite"):
+            continue
+        rewrite: Dict = {}
+        if action == "rewrite":
+            raw_rewrite = then.get("rewrite")
+            if not isinstance(raw_rewrite, dict):
+                continue
+            rewrite = {str(k): v for k, v in raw_rewrite.items()}
         try:
+            exit_code = when.get("exit_code")
             rules.append(Rule(
-                command_re=(re.compile(str(when["command_re"]), re.I)
-                            if when.get("command_re") else None),
-                error_re=(re.compile(str(when["error_re"]), re.I)
-                          if when.get("error_re") else None),
+                command_re=patterns["command_re"],
+                error_re=patterns["error_re"],
                 tool=str(when.get("tool", "") or "").strip(),
                 append_hint=hint,
+                action=action,
+                rewrite=rewrite,
+                exit_code=(int(exit_code) if exit_code is not None
+                           and str(exit_code).lstrip("-").isdigit() else None),
+                exit_code_nonzero=bool(when.get("exit_code_nonzero", False)),
             ))
         except re.error:
             continue
@@ -123,6 +168,15 @@ def get_rules(workspace: str) -> Rules:
             rules = Rules()
         _cache[key] = (mtime, rules)
         return rules
+
+
+def decide_rules(workspace: str, tool: str, command: str) -> List[Rule]:
+    """dispatch 前的硬动作决策；任何异常都降级为无规则，不影响主流程。"""
+    try:
+        rules = get_rules(workspace)
+        return rules.decide(tool, command) if not rules.empty else []
+    except Exception:
+        return []
 
 
 def apply_rule_hints(workspace: str, tool: str, command: str, stdout: str,

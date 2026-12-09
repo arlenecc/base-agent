@@ -169,8 +169,14 @@ def load_improve_overrides(harness_dir: Optional[Path]) -> Dict[str, str]:
 
 
 def with_override(stage: str, builtin: str, overrides: Dict[str, str]) -> str:
-    """内置提示 + 用户/RSI 覆盖段（P4：改进流程自改进的落点）。"""
+    """内置提示 + 用户/RSI 覆盖段（P4：改进流程自改进的落点）。
+
+    覆盖文件首行写 `# HARNESS REPLACE_STAGE` 时整段替换内置提示；
+    否则保持追加语义（兼容既有用法）。
+    """
     extra = (overrides or {}).get(stage, "")
     if not extra:
         return builtin
+    if extra.lstrip().startswith("# HARNESS REPLACE_STAGE"):
+        return extra.split("\n", 1)[-1].strip()
     return builtin + "\n\n# OVERRIDES FROM improve/" + stage + ".md\n\n" + extra

@@ -17,6 +17,8 @@ class MCPTool(Tool):
         self._tool_def = tool_def
 
         self.name = tool_def.get("name", "")
+        # 注册表 key 可因重名被加 server 前缀；远端必须仍用 server 暴露的原名。
+        self._remote_name = self.name
         self.description = tool_def.get("description", "")
         # MCP uses JSON Schema for inputSchema; convert to OpenAI function-call
         # parameters format (they are compatible).
@@ -32,9 +34,17 @@ class MCPTool(Tool):
             "properties": properties if isinstance(properties, dict) else {},
             "required": required if isinstance(required, list) else [],
         }
-        # MCP tools are external — always mark as destructive so they require
-        # confirmation unless overridden in the tool definition.
-        self.destructive = True
+        # MCP 2025 annotations：只读工具并发且无需确认；未提供时保守处理。
+        annotations = tool_def.get("annotations") or {}
+        if isinstance(annotations, dict):
+            read_only = bool(annotations.get("readOnlyHint", False))
+            destructive_hint = bool(annotations.get("destructiveHint", False))
+        else:
+            read_only, destructive_hint = False, False
+        self.destructive = destructive_hint or not read_only
+        self.parallel_safe = read_only
+        self.permission_domains = frozenset(
+            {f"mcp:{getattr(self._client, 'name', '') or 'server'}"})
 
     def bind(self, config: Any, registry: ToolRegistry) -> None:
         pass
@@ -65,7 +75,7 @@ class MCPTool(Tool):
                           f"unknown argument(s): {', '.join(sorted(unknown))}",
                 )
         try:
-            output = self._client.call_tool(self.name, kwargs)
+            output = self._client.call_tool(self._remote_name, kwargs)
             return ToolResult(success=True, output=output)
         except Exception as e:
             return ToolResult(success=False, error=str(e))

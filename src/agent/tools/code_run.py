@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import AgentConfig
 from .base import Tool, ToolRegistry, ToolResult, current_cancel_check
+from .proc_env import tool_env
 from .risk import is_risky_code
 
 logger = logging.getLogger(__name__)
@@ -519,6 +520,8 @@ class CodeRunTool(Tool):
                 [sys.executable, "-I", "-c", bootstrap],
                 cwd=ws, capture_output=True, text=True, timeout=t,
                 start_new_session=True,
+                env=(tool_env() if getattr(self.config, "scrub_tool_env", True)
+                     else None),
             )
             out, err, rc = cp.stdout, cp.stderr, cp.returncode
         except subprocess.TimeoutExpired as e:

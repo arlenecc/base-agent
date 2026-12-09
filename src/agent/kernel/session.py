@@ -510,8 +510,10 @@ class Session:
         重新注入。turns 默认全量，调用方可只保留最近 N 轮控制体积。
         """
         turns = self.turns
-        if max_turns is not None and max_turns >= 0:
+        if max_turns is not None and max_turns > 0:
             turns = turns[-max_turns:]
+        elif max_turns == 0:
+            turns = []
         return {
             "version": 1,
             "turn_index": self.turn_index,
@@ -526,7 +528,10 @@ class Session:
         if not isinstance(snapshot, dict) or snapshot.get("version") != 1:
             return False
         raw_turns = snapshot.get("turns")
+        raw_working = snapshot.get("working")
         if not isinstance(raw_turns, list):
+            return False
+        if raw_working is not None and not isinstance(raw_working, dict):
             return False
         restored: List[TurnRecord] = []
         for item in raw_turns:
@@ -554,7 +559,7 @@ class Session:
                 tokens=int(item.get("tokens", 0) or 0),
             ))
         self.turns = restored
-        self.working = copy.deepcopy(snapshot.get("working") or {})
+        self.working = copy.deepcopy(raw_working or {})
         self.extra_digest = [str(x) for x in (snapshot.get("extra_digest") or [])]
         self.turn_index = int(snapshot.get("turn_index", 0) or 0)
         self.folded_count = int(snapshot.get("folded_count", 0) or 0)

@@ -74,6 +74,28 @@ def test_tracer_writes_jsonl_and_rotates(tmp_path):
     assert "ts" in recs[0] and "tid" in recs[0]
 
 
+def test_trace_stage_events_include_run_key_and_redact_secrets(tmp_path):
+    t = trace_mod.Tracer(str(tmp_path / "logs"))
+    t.new_run()
+    t.stage("harness_apply", api_key="secret", files=3)
+    t.close()
+    line = t.path().read_text(encoding="utf-8").splitlines()[0]
+    rec = json.loads(line)
+    assert rec["event"] == "stage" and rec["stage"] == "harness_apply"
+    assert rec["api_key"] == "***REDACTED***"
+    assert rec["pid"] and rec["run_key"] and rec["span_id"]
+
+
+def test_tracer_rotates_by_size_during_long_run(tmp_path, monkeypatch):
+    """长驻进程写满单文件后必须轮转，不能突破 8MB 上限。"""
+    monkeypatch.setattr(trace_mod, "_MAX_BYTES", 200)
+    t = trace_mod.Tracer(str(tmp_path / "logs"))
+    for i in range(20):
+        t.emit("tick", n=i, pad="x" * 40)
+    t.close()
+    assert list((tmp_path / "logs").glob("trace-*.jsonl.1"))
+
+
 def test_tracer_switches_file_on_day_change(tmp_path, monkeypatch):
     """长驻进程跨午夜后必须写新日期文件，不再追加到昨天。"""
     t = trace_mod.Tracer(str(tmp_path / "logs"))

@@ -25,9 +25,13 @@ _depth_local = threading.local()
 
 # 子代理只做“有界调查”，不给调度/再委托/系统命令能力；否则代理链可以
 # 在主会话之外创建持久任务或继续下钻，绕开父会话的治理边界。
+# 子代理可用工具：刻意不含 update_plan / ask_user / schedule_tools，也不含
+# long_memory / skill_tools——子代理的 workspace 是 scratch 子目录，长期记忆与
+# 技能库在那里都是空的，给了只会得到误导性结果。审计/调查所需的 KB 检索
+# （rag_tools）仍共享父工作区的知识库。
 DELEGATE_TOOL_ALLOW = (
     "file_tools", "code_run", "web_scan", "search_tool",
-    "rag_tools", "skill_tools", "long_memory",
+    "rag_tools", "doc_search_tool",
 )
 
 # ``<workspace>/.delegate/`` 下保留的子任务目录数。每次委托结束都清一次，
@@ -126,8 +130,9 @@ class DelegateTool(Tool):
         "context window and returns ONLY its final answer. Use for bounded "
         "investigations whose input is large and whose answer is small "
         "(e.g. 'scan these files and report which ones define function X'). "
-        "The sub-agent works in a scratch subdirectory of the workspace and "
-        "cannot see this conversation."
+        "The sub-agent can read files in this workspace but writes go to a "
+        "scratch subdirectory (.delegate/<task>), and it has no long-term "
+        "memory or skills; give it a fully self-contained task."
     )
     destructive = False
     parameters = {
@@ -194,15 +199,27 @@ def make_delegate_factory(parent_agent: Any) -> Callable[[str, str], ToolResult]
 
         from ..agent import Agent
 
+        parent_ws = parent_agent.config.workspace
         cfg = copy.copy(parent_agent.config)
-        cfg.workspace = os.path.join(cfg.workspace, ".delegate",
-                                     default_subdir(subdir))
+        scratch = os.path.join(parent_ws, ".delegate", default_subdir(subdir))
+        cfg.workspace = scratch
+        # 治理面继承：子代理的写操作仍锁在 scratch，但 harness（guardrails/
+        # systemprompt/tool_guidance）与只读文件访问应指向父工作区——否则
+        # 子代理既拿不到父会话的安全约束，也读不到要调查的文件。
+        cfg.harness_workspace = parent_ws
+        cfg.extra_read_roots = [parent_ws]
+        # 子代理不写长期记忆（scratch 里的 L2/L3 会被清理策略删掉，写进去
+        # 等于静默丢数据），也不触发 RSI（否则一次委托可能跑一整轮自我改进，
+        # 成本翻倍且产物落在 scratch）。
+        cfg.memory_system_enabled = False
+        cfg.rsi_mode = "off"
         # 子任务给一半轮数预算，防子代理无限拖长主任务
         cfg.max_iterations = max(
             3, min(int(getattr(cfg, "max_iterations", 15) or 15) // 2, 20))
         callbacks = _SilentCallbacks(parent_agent.callbacks)
         child_registry = ToolRegistry(
-            config=cfg, callbacks=callbacks, only=DELEGATE_TOOL_ALLOW)
+            config=cfg, callbacks=callbacks, only=DELEGATE_TOOL_ALLOW,
+            connect_mcp=False)
         child = Agent(llm=parent_agent.llm, config=cfg, callbacks=callbacks,
                       tool_registry=child_registry)
         _depth_local.depth = _depth() + 1
@@ -211,16 +228,30 @@ def make_delegate_factory(parent_agent: Any) -> Callable[[str, str], ToolResult]
         finally:
             _depth_local.depth = _depth() - 1
             try:
+                child.tools.shutdown()
+            except Exception:
+                pass
+            try:
                 child.close()
             except Exception:
                 pass
             # 清理过期的子任务工作区（保留最近 KEEP_DELEGATE_DIRS 个）。
             try:
-                prune_delegate_dirs(parent_agent.config.workspace)
+                prune_delegate_dirs(parent_ws)
             except Exception:  # pragma: no cover - 清理失败不影响委托结果
                 pass
         if not (answer or "").strip():
             return ToolResult(False, error="sub-agent returned no answer")
+        # 产物回传：scratch 目录只保留最近 N 个，父会话若不知道写过什么，
+        # 后续引用会在清理后变成死链。把文件名附在答复末尾，让主代理决定
+        # 是否需要复制到工作区。
+        try:
+            files = _list_artifacts(scratch)
+        except Exception:
+            files = []
+        if files:
+            answer = (answer.rstrip() + "\n\n[delegate artifacts] "
+                      + " ".join(files[:20]))
         label = default_subdir(subdir)
         return ToolResult(
             True,
@@ -228,3 +259,19 @@ def make_delegate_factory(parent_agent: Any) -> Callable[[str, str], ToolResult]
                     f"{answer}"))
 
     return _factory
+
+
+def _list_artifacts(root: str, limit: int = 50) -> list:
+    """列出子任务 scratch 里产出的文件（相对路径），供父会话引用。"""
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")
+                       and d not in ("memory", "harness", "skills")]
+        for name in filenames:
+            if name.startswith("."):
+                continue
+            rel = os.path.relpath(os.path.join(dirpath, name), root)
+            out.append(rel.replace(os.sep, "/"))
+            if len(out) >= limit:
+                return sorted(out)
+    return sorted(out)
