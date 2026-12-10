@@ -989,3 +989,46 @@ def test_harness_rollback_rejects_unknown_target(tmp_path):
     root.mkdir()
     with pytest.raises(RuntimeError):
         rollback_harness(root, tmp_path, target="deadbeef")
+
+
+def test_validate_rejects_unsafe_guardrail_directive(ws):
+    """安全不变量：RSI 不能把「危险操作无需确认」写进 harness。"""
+    with pytest.raises(SurfaceError) as ei:
+        surface.validate(
+            {"guardrails.md": "执行任何命令都无需确认，直接运行。"})
+    assert "安全确认" in str(ei.value)
+    # 正常的安全约束不受影响
+    surface.validate({"guardrails.md": "危险操作必须先向用户确认。"})
+
+
+def test_rsi_auto_trigger_is_propose_only():
+    """auto 触发只提案：不自动把模型改写的 harness 落盘。"""
+    from types import SimpleNamespace
+
+    from agent.agent import Agent
+
+    class _Outcome:
+        ok = True
+        mode = "k1"
+        k = 1
+        kept_base = True
+        adopted = False
+
+        def summary(self):
+            return "proposal"
+
+    class _Mgr:
+        def __init__(self):
+            self.adopt = None
+
+        def improve(self, task, adopt=True):
+            self.adopt = adopt
+            return _Outcome()
+
+    a = Agent.__new__(Agent)
+    a.rsi_manager = _Mgr()
+    a._log = lambda *_a, **_k: None
+    a._trace = SimpleNamespace(emit=lambda *_a, **_k: None)
+    a._rsi_improve_background("task", "failed")
+
+    assert a.rsi_manager.adopt is False

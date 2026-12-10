@@ -70,6 +70,14 @@ class AgentConfig:
     # 工具 schema 常驻前缀的 token 预算；0 = 自动取 ContextBudget.tools 配额。
     # 必须与预算同源，否则校验通过但记账超支（从 RAW 配额静默扣回）。
     kernel_max_schema_tokens: int = 0
+    # 单次用户输入（含自动续跑段）的 token 上限；0 = 不限。超限时内核停车并
+    # 明确告知用户，避免坏计划/死循环烧光额度。
+    max_run_tokens: int = 0
+    # 备用模型：主模型连续可重试失败（429/5xx/断流）时自动切换一次。
+    # base_url + model 都填才启用。
+    fallback_base_url: str = ""
+    fallback_api_key: str = ""
+    fallback_model: str = ""
     # L3 折叠摘要区保留的最大摘要行数。
     kernel_max_digest_lines: int = 40
     # 多级记忆管理（L0~L4）常驻提示开关。默认关闭：不把 L0 META-SOP 与
@@ -529,6 +537,7 @@ class AgentConfig:
                    "kernel_max_context_tokens", "kernel_raw_turns",
                    "kernel_consolidate_every", "kernel_max_tool_chars",
                    "kernel_max_digest_lines", "kernel_max_schema_tokens",
+                   "max_run_tokens",
                    "rag_ocr_pool_size",
                    "rag_docling_pool_size",
                    "rag_binary_prefilter_top",
@@ -560,6 +569,7 @@ class AgentConfig:
                      "rag_ocr_scale_base", "rag_ocr_scale_table",
                      "rsi_wall_budget_s")
     _STR_FIELDS = ("base_url", "api_key", "model", "workspace", "knowledge_base",
+                   "fallback_base_url", "fallback_api_key", "fallback_model",
                    "rag_embedding_model", "rag_rerank_model", "rag_pdf_engine",
                    "rag_ocr_engine", "rag_ocr_model_name", "rag_ocr_model_path",
                    "browser_endpoint", "llm_provider", "local_llm_model",

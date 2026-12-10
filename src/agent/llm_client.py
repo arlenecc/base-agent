@@ -369,3 +369,69 @@ class LLMClient:
             self._http.close()
         except Exception:
             pass
+
+
+class FallbackLLM:
+    """主模型可重试失败时自动切换一次备用模型的包装器。
+
+    切换条件必须同时满足：
+      * 异常是 ``LLMError`` 且 ``retryable=True``（429/5xx/断流）；
+      * **尚未向下游 yield 过任何事件**——已经输出半段内容再切换会把两段
+        输出拼在一起，用户看到的是错乱回答，因此宁可抛错。
+
+    除此之外的所有属性/方法都透传给主客户端（``__getattr__``），对内核与
+    UI 来说它和普通 client 没有区别。``cancel_check`` 用属性转发到两个
+    客户端，保证「终止对话」在备用模型上同样生效。
+    """
+
+    def __init__(self, primary: Any, fallback: Any,
+                 on_switch: Optional[Callable[[str], None]] = None):
+        self.primary = primary
+        self.fallback = fallback
+        self.on_switch = on_switch
+
+    def __getattr__(self, name: str) -> Any:
+        # primary/fallback/on_switch 是实例属性；这里只处理未定义的其余属性。
+        if name in ("primary", "fallback", "on_switch"):
+            raise AttributeError(name)
+        return getattr(self.primary, name)
+
+    @property
+    def cancel_check(self) -> Optional[Callable[[], bool]]:
+        return getattr(self.primary, "cancel_check", None)
+
+    @cancel_check.setter
+    def cancel_check(self, fn: Optional[Callable[[], bool]]) -> None:
+        for client in (self.primary, self.fallback):
+            try:
+                client.cancel_check = fn
+            except Exception:
+                pass
+
+    def chat_stream(self, *args: Any, **kwargs: Any) -> Iterator[StreamEvent]:
+        emitted = False
+        reason = "retryable_error"
+        try:
+            for ev in self.primary.chat_stream(*args, **kwargs):
+                emitted = True
+                yield ev
+            return
+        except LLMError as e:
+            # 已经输出过内容 / 非瞬时失败：不能切换，原样上抛。
+            if emitted or not e.retryable:
+                raise
+            reason = str(getattr(e, "status", "") or "retryable_error")
+        if callable(self.on_switch):
+            try:
+                self.on_switch(reason)
+            except Exception:
+                pass
+        yield from self.fallback.chat_stream(*args, **kwargs)
+
+    def close(self) -> None:
+        """关闭两个客户端；主客户端重复 close 是幂等的。"""
+        for client in (self.primary, self.fallback):
+            try:
+                client.close()
+            except Exception:
+                pass

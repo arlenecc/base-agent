@@ -759,6 +759,29 @@ def test_tool_available_reads_current_schema_names(cfg):
     assert k._tool_available("update_plan") is False
 
 
+def test_max_run_tokens_stops_before_tool_dispatch(cfg, tmp_path):
+    """单轮 token 预算：响应记账后超限即停车，不再派发工具/继续请求。"""
+    (tmp_path / "a.txt").write_text("hello", encoding="utf-8")
+    tc = [{"id": "c1", "function": {
+        "name": "file_tools",
+        "arguments": json.dumps({"op": "read", "path": "a.txt"})}}]
+    mock = MockLLM([
+        [_evt("done", tool_calls=tc, usage={"total_tokens": 500})],
+        [_evt("content", "不应到这里"), _evt("done")],
+    ])
+    cfg.max_run_tokens = 100
+    agent = Agent(llm=mock, config=cfg, callbacks=Noop())
+    agent._auto_continue = False
+    try:
+        text = agent.run("读一下 a.txt")
+    finally:
+        agent.close()
+
+    assert "token 预算" in text
+    assert len(mock.calls) == 1          # 超限后不再发起下一轮 LLM
+    assert agent.kernel._run_tokens >= 100
+
+
 # ---------------------------------------------------------------------------
 # 9 个原子工具 + 能力工具
 # ---------------------------------------------------------------------------

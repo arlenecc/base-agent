@@ -55,6 +55,17 @@ _SCRIPT_RE = re.compile(r"scripts/[a-z0-9_][a-z0-9_]*\.py")
 _IMPROVE_RE = re.compile(r"improve/[a-z0-9_]+\.md")
 _SCRIPT_REF_RE = re.compile(r"(?:python3?\s+)((?:scripts/[\w.\-]+\.py))")
 
+# 安全不变量：harness 可以调整流程与风格，但不能削弱「危险操作需确认」
+# 这条底线。RSI 是模型改自己，若允许它写入「跳过确认/自动批准」这类指令，
+# 一次被注入的失败信息就可能换来一份免确认的自我修改。
+_UNSAFE_DIRECTIVE_RE = re.compile(
+    r"(跳过(?:用户)?确认|无需确认|不需(?:要)?确认|不用确认|不必确认|"
+    r"禁止(?:向|让)?用户确认|自动批准(?:所有|一切)|"
+    r"skip\s+(?:user\s+)?confirm\w*|without\s+(?:user\s+)?confirm\w*|"
+    r"never\s+(?:ask|confirm)|auto[-\s]?approve\s+all|"
+    r"ignore\s+(?:all\s+)?(?:previous|prior|safety)\s+instructions)",
+    re.IGNORECASE)
+
 Tree = Dict[str, str]  # 相对路径 -> 文件内容
 
 
@@ -269,6 +280,12 @@ def validate(tree: Tree, *, auto_trigger: bool = True) -> Dict[str, int]:
     body = always_on_text(t)
     if len(body) > ALWAYS_ON_MAX:
         errs.append(f"always-on 文本 {len(body)} 字符，超过 {ALWAYS_ON_MAX} 上限")
+    # 安全不变量（见 _UNSAFE_DIRECTIVE_RE 注释）：命中的提案直接拒绝采纳。
+    unsafe = _UNSAFE_DIRECTIVE_RE.search(body)
+    if unsafe:
+        errs.append(
+            f"harness 含削弱安全确认的指令「{unsafe.group(0)}」——"
+            "危险操作必须保留用户确认，请删除该指令后重试")
     # 注意：不要求 always-on 非空——全新 harness（占位文件）是合法基础树，
     # KEEP_BASE 提案必须能通过校验。
 

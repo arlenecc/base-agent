@@ -121,6 +121,27 @@ def test_tracer_never_raises_on_bad_dir(tmp_path):
     assert t.dropped > 0
 
 
+def test_tracer_cleanup_removes_old_daily_files(tmp_path):
+    """按日 trace 会无限累积：首次写当天文件时清掉超过保留期的旧文件。"""
+    import time as _time
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    old = logs / "trace-2020-01-01.jsonl"
+    old.write_text('{"event":"old"}\n', encoding="utf-8")
+    stale = _time.time() - (trace_mod._KEEP_DAYS + 1) * 86400
+    os.utime(old, (stale, stale))
+    keep = logs / "trace-recent.jsonl"
+    keep.write_text('{"event":"keep"}\n', encoding="utf-8")
+
+    t = trace_mod.Tracer(str(logs))
+    t.emit("today")
+    t.close()
+
+    assert not old.exists()
+    assert keep.exists()
+
+
 def test_disabled_tracer_is_zero_cost(tmp_path, monkeypatch):
     monkeypatch.setenv("BASE_AGENT_TRACE", "0")
     t = trace_mod.get_tracer(str(tmp_path), enabled=True)
@@ -163,6 +184,12 @@ def test_agent_run_emits_run_tool_and_exit(tmp_path):
     start = [e for e in events if e["event"] == "run_start"][0]
     assert start["run"] > 0 and start["input_hash"]
     assert '"rag_mode"' in start["config"] and '"model"' in start["config"]
+    # harness/提示词版本指纹：结果要能和「哪一版 harness」关联
+    assert start["prompt_hash"] and start["harness_hash"]
+    # 单步 LLM 指标：延迟/截断/token 用量
+    steps = [e for e in events if e["event"] == "llm_step"]
+    assert steps and "ttft_s" in steps[0] and steps[0]["total_tokens"] > 0
+    assert steps[0]["truncated"] is False
     end = [e for e in events if e["event"] == "run_end"][-1]
     assert end["reason"] and end["text_len"] > 0
     # 同一个 run_id 串起整轮

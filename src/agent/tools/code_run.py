@@ -195,6 +195,9 @@ def _install_popen_guard() -> None:
             if sink is None:
                 return _real_popen(*a, **kw)
             kw.setdefault("start_new_session", True)
+            # 子进程默认不继承密钥类环境变量（防提示注入后 env 外泄）。
+            if getattr(_PROC_TLS, "scrub_env", True):
+                kw.setdefault("env", tool_env())
             proc = _real_popen(*a, **kw)
             lock = getattr(_PROC_TLS, "sink_lock", None)
             if lock is None:
@@ -638,6 +641,8 @@ class CodeRunTool(Tool):
             _PATH_OP_TLS.guard = lambda path: _ensure_inside_workspace(ws, path)
             _PROC_TLS.sink = _spawned
             _PROC_TLS.sink_lock = _spawned_lock
+            _PROC_TLS.scrub_env = bool(
+                getattr(self.config, "scrub_tool_env", True))
             try:
                 # os.chdir / sys.stdout 替换是**进程级**全局状态，不是线程级的：
                 # 执行期间其它线程的相对路径与 print 都会受影响。这里接受这段

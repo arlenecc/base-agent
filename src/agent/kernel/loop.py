@@ -377,6 +377,9 @@ class GuardState:
     kb_content_nudge: int = 0
     last_no_tool_norm: str = ""
     same_no_tool_streak: int = 0
+    # 本段 run 的 token 消耗（prompt+completion，含估算的 reasoning）。
+    # 不跨段传递：预算按「一次用户输入」计，续跑段重新计。
+    run_tokens: int = 0
     # ---- 反思门 / 规划门 / 同 hint 拦截 ----
     finish_nudge: int = _dc_field(default=0, metadata=_CARRIED)
     final_reflect: int = _dc_field(default=0, metadata=_CARRIED)
@@ -1089,6 +1092,19 @@ class KernelLoop:
                 # user 消息；取消即丢弃，回退掉。
                 self._rollback_turn(session)
                 exit_reason = self._exit(ExitReason.CANCELLED)
+                break
+
+            # 单轮 token 预算（config.max_run_tokens，0=不限）：超过后不再派发
+            # 工具，直接停车并告知用户。没有这道闸时，坏计划/死循环只能靠
+            # max_iterations 兜底，而每轮的 prompt 可能已经很大。
+            _run_limit = int(getattr(self.config, "max_run_tokens", 0) or 0)
+            if _run_limit > 0 and self._run_tokens >= _run_limit:
+                self._rollback_turn(session)
+                final_text = (
+                    f"（本轮 token 预算 {_run_limit} 已用完，已暂停以避免继续消耗。"
+                    "可以回复「继续」让我接着做，或在配置里调高 max_run_tokens。）")
+                exit_reason = self._exit(ExitReason.MAX_TURNS)
+                self.log(f"[kernel] token 预算用尽: {self._run_tokens}/{_run_limit}")
                 break
 
             # 本地后端的寒暄/能力类问答已在进入循环前短路（不调 LLM、不派发
@@ -2014,11 +2030,29 @@ class KernelLoop:
                 self._total_tokens = getattr(self, "_total_tokens", 0) + api_total
             else:
                 self._total_tokens = getattr(self, "_total_tokens", 0) + api_total + est_reasoning
+            # 单段 run 的预算记账（见 GuardState.run_tokens）
+            self._run_tokens += (api_total if (api_reasoning or not reasoning_text)
+                                 else api_total + est_reasoning)
         completion = int(usage.get("completion_tokens") or 0)
         gen_elapsed = max(time.time() - (ttfb or t0), 1e-6)
         try:
             self.callbacks.on_token_speed(self._total_tokens,
                                           completion / gen_elapsed if completion else 0.0)
+        except Exception:
+            pass
+        # 单步 LLM 指标：延迟/吞吐/截断是 harness 调优最直接的证据。
+        try:
+            self._trace(
+                "llm_step",
+                turn=int(self._turns_used),
+                ttft_s=round((ttfb or t0) - t0, 3),
+                total_s=round(time.time() - t0, 3),
+                prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                completion_tokens=completion,
+                total_tokens=int(self._total_tokens),
+                truncated=bool(stream_truncated or not seen_done),
+                tool_calls=len(calls),
+            )
         except Exception:
             pass
 

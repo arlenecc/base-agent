@@ -1208,3 +1208,21 @@ def test_prune_delegate_dirs_keeps_recent(tmp_path):
 
     # 目录不存在时零开销、不抛异常
     assert prune_delegate_dirs(str(tmp_path / "nope")) == 0
+
+
+def test_shell_run_scrubs_secret_env(config, monkeypatch):
+    """shell 子进程默认不继承密钥类环境变量（防注入后外泄）。"""
+    monkeypatch.setenv("BASE_AGENT_TEST_TOKEN", "s3cr3t-value")
+    cmd = 'echo "token=${BASE_AGENT_TEST_TOKEN:-<none>}"'
+
+    reg = _reg(config)
+    res = reg.execute("shell_run", {"command": cmd})
+    assert res.success, res.error
+    assert "s3cr3t-value" not in res.output
+
+    # 显式关闭脱敏时按原样透传（兼容依赖环境变量的老工作流）
+    config.scrub_tool_env = False
+    res2 = reg.execute("shell_run", {"command": cmd})
+    assert res2.success, res2.error
+    assert "s3cr3t-value" in res2.output
+    reg.shutdown()

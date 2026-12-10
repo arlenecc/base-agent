@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 from .config import AgentConfig
-from .llm_client import LLMClient, StreamEvent
+from .llm_client import FallbackLLM, LLMClient, StreamEvent
 from .skills import SkillManager
 from .tools import (
     ToolRegistry, ToolResult, parse_args,
@@ -451,7 +451,15 @@ class _ToolDispatcher:
             if needs_confirm:
                 confirm_msg = agent._confirm_message(name, args)
                 confirmed_hash = _args_hash(args)
-                if not agent.callbacks.confirm(confirm_msg):
+                approved = bool(agent.callbacks.confirm(confirm_msg))
+                # 审计：谁批准/拒绝了哪个危险操作，事后必须能追溯。
+                try:
+                    agent._trace.emit("confirm", tool=name,
+                                      approved=approved,
+                                      args=_brief_tool_args(args))
+                except Exception:
+                    pass
+                if not approved:
                     agent._log(f"[tool] {name} DENIED by user")
                     res = ToolResult(False, error=f"User denied {name} ({confirm_msg})")
                     # 注意：**故意不发** on_tool_start——工具从未真正启动。
@@ -674,6 +682,9 @@ class Agent:
         skills: Optional[SkillManager] = None,
     ):
         self.llm = llm  # object with chat_stream(messages, tools, temperature)
+        # 备用模型包装器的所有权：只有本 Agent 自己包的才在 close() 里关备用
+        # 客户端；子代理直接用父 Agent 的包装器，不能替父级关连接。
+        self._owns_llm_wrapper = False
         self.config = config
         self.callbacks = callbacks
         # 辅助模型（用于事实抽取、RAG 检索结果归纳等轻量子任务），由 UI 在运行时
@@ -755,6 +766,10 @@ class Agent:
         self._trace = _trace_mod.get_tracer(
             getattr(config, "workspace", "."),
             bool(getattr(config, "trace_enabled", True)))
+        # 备用模型：配置了 fallback_base_url + fallback_model 且主模型是
+        # HTTP 客户端时，套一层「可重试失败自动切换」包装（本地模型无 429
+        # 场景，保持原样）。
+        self.llm = self._wrap_with_fallback(self.llm)
         self.dispatcher = _ToolDispatcher(self)
         self.kernel = KernelLoop(
             # 传 callable：UI「应用配置」会整体替换 agent.llm
@@ -840,6 +855,51 @@ class Agent:
             self._log(f"[memory] boot archive error: {e}")
 
     # ------------------------------------------------------------------
+    def _wrap_with_fallback(self, llm: Any) -> Any:
+        """主模型为 HTTP 客户端且配置了备用模型时，套一层故障切换包装。
+
+        仅在可重试失败（429/5xx/断流）且尚未产生任何流事件时切换一次；
+        切换事件写 trace，便于事后区分「模型质量波动」和「服务端限流」。
+        """
+        fb_url = str(getattr(self.config, "fallback_base_url", "") or "").strip()
+        fb_model = str(getattr(self.config, "fallback_model", "") or "").strip()
+        if not fb_url or not fb_model or isinstance(llm, FallbackLLM):
+            return llm
+        # 本地后端 / 测试 mock 没有 HTTP 限流场景，保持原样（也避免破坏
+        # 测试里对 mock 的调用断言）。
+        if not isinstance(llm, LLMClient):
+            return llm
+        try:
+            fallback = LLMClient(
+                base_url=fb_url,
+                api_key=str(getattr(self.config, "fallback_api_key", "") or ""),
+                model=fb_model,
+                timeout=float(getattr(llm, "timeout", 120.0) or 120.0),
+                max_tokens=int(getattr(llm, "max_tokens", 32768) or 32768),
+                top_p=float(getattr(llm, "top_p", 1.0) or 1.0),
+                min_p=float(getattr(llm, "min_p", 0.0) or 0.0),
+                top_k=int(getattr(llm, "top_k", 0) or 0),
+                repetition_penalty=float(
+                    getattr(llm, "repetition_penalty", 1.0) or 1.0),
+            )
+        except Exception as e:  # pragma: no cover - 备用模型不可用不致命
+            self._log(f"[llm] 备用模型初始化失败（忽略）: {e}")
+            return llm
+
+        def _on_switch(reason: str) -> None:
+            self._log(
+                f"[llm] 主模型可重试失败（{reason}），已切换备用模型 {fb_model}")
+            try:
+                self._trace.emit("llm_fallback", model=fb_model,
+                                 base_url=fb_url, reason=reason)
+            except Exception:
+                pass
+
+        self._log(f"[llm] 已启用备用模型：{fb_model} @ {fb_url}")
+        self._owns_llm_wrapper = True
+        return FallbackLLM(llm, fallback, on_switch=_on_switch)
+
+    # ------------------------------------------------------------------
     def reset(self) -> None:
         """清空会话状态（UI 的「清空对话」）。"""
         self._history = []
@@ -902,6 +962,16 @@ class Agent:
         关闭必须持锁：后台抽取/蒸馏线程可能正在用它，裸关会让它们半路炸掉
         （并留下未归还的连接）。取不到锁说明有后台调用在跑，交给线程自己收尾。
         """
+        # 备用模型连接池由本 Agent 自己创建（主客户端归 UI 所有），这里必须
+        # 关掉，否则每次「应用配置」都会泄漏一份 httpx 连接。子代理继承父级
+        # 包装器（_owns_llm_wrapper=False），不会误关父会话的连接。
+        if getattr(self, "_owns_llm_wrapper", False):
+            fb = getattr(self.llm, "fallback", None)
+            if fb is not None:
+                try:
+                    fb.close()
+                except Exception:
+                    pass
         lock = getattr(self, "_fact_extract_lock", None)
         acquired = bool(lock and lock.acquire(blocking=False))
         try:
@@ -1224,13 +1294,17 @@ class Agent:
         from .llm_client import LLMClient
         from .local.llm import LocalLLMClient
 
+        # 备用模型包装器不是真实客户端：抽取要基于它代理的主客户端判断，
+        # 并按主客户端参数新建独立连接池（不能用包装器共享主线程的 httpx）。
+        main = self.llm.primary if isinstance(self.llm, FallbackLLM) else self.llm
+
         # 辅助模型（若已配置并加载）且主模型是真实客户端时，事实抽取改用它，
         # 避免与主模型抢占推理资源。主模型是测试 mock / 脚本化 LLM 时（非真实
         # 客户端），仍走下方逻辑复用主 llm——否则会用真实辅助模型替换掉 mock，
         # 既偏离测试预期又白白加载一份权重。辅助客户端由 main_window 管理生命
         # 周期（加载/卸载），这里只读用、不缓存、不关闭。
         aux = getattr(self, "aux_llm", None)
-        main_is_real = isinstance(self.llm, (LLMClient, LocalLLMClient))
+        main_is_real = isinstance(main, (LLMClient, LocalLLMClient))
         if aux is not None and main_is_real and isinstance(aux, (LLMClient, LocalLLMClient)):
             self._extract_source = "aux"
             return aux
@@ -1245,22 +1319,22 @@ class Agent:
 
         # 「应用配置」换模型后必须重建：缓存的客户端仍指向旧 base_url/model。
         # 本地模型按对象身份做 key（没有 base_url/model 属性）。
-        cur_key = (type(self.llm).__name__,
-                   getattr(self.llm, "base_url", None),
-                   getattr(self.llm, "model", None))
+        cur_key = (type(main).__name__,
+                   getattr(main, "base_url", None),
+                   getattr(main, "model", None))
         cached = getattr(self, "_extract_llm", None)
         if cached is not None and getattr(self, "_extract_llm_key", None) == cur_key:
             return cached
 
-        if not isinstance(self.llm, (LLMClient, LocalLLMClient)):
+        if not isinstance(main, (LLMClient, LocalLLMClient)):
             # Non-LLMClient (test mock / scripted): reuse self.llm (no shared
             # socket state to race).
             self._extract_source = "main-fallback"
             return self.llm
-        if isinstance(self.llm, LocalLLMClient):
+        if isinstance(main, LocalLLMClient):
             # 本地模型：抽取复用主客户端，避免重复加载 GB 级权重（本地推理可共享）。
             self._extract_source = "main-fallback"
-            self._extract_llm = self.llm
+            self._extract_llm = main
             self._extract_llm_key = cur_key
             return self._extract_llm
 
@@ -1292,15 +1366,15 @@ class Agent:
                 self._extract_llm = None
             try:
                 self._extract_llm = LLMClient(
-                    base_url=self.llm.base_url,
-                    api_key=self.llm.api_key,
-                    model=self.llm.model,
-                    timeout=self.llm.timeout,
-                    max_tokens=self.llm.max_tokens,
-                    top_p=self.llm.top_p,
-                    min_p=self.llm.min_p,
-                    top_k=self.llm.top_k,
-                    repetition_penalty=self.llm.repetition_penalty,
+                    base_url=main.base_url,
+                    api_key=main.api_key,
+                    model=main.model,
+                    timeout=main.timeout,
+                    max_tokens=main.max_tokens,
+                    top_p=main.top_p,
+                    min_p=main.min_p,
+                    top_k=main.top_k,
+                    repetition_penalty=main.repetition_penalty,
                 )
                 self._extract_llm_key = cur_key
                 return self._extract_llm
@@ -1356,10 +1430,11 @@ class Agent:
         from .llm_client import LLMClient
         from .local.llm import LocalLLMClient
 
-        if not isinstance(self.llm, (LLMClient, LocalLLMClient)):
+        main = self.llm.primary if isinstance(self.llm, FallbackLLM) else self.llm
+        if not isinstance(main, (LLMClient, LocalLLMClient)):
             return self.llm   # mock / scripted：无共享 socket 状态
-        if isinstance(self.llm, LocalLLMClient):
-            return self.llm   # 本地：复用主实例，kv_group 隔离
+        if isinstance(main, LocalLLMClient):
+            return main       # 本地：复用主实例，kv_group 隔离
         # 外部 LLMClient：复用已缓存的专用 client（_get_extract_llm 已建好）
         cached = getattr(self, "_extract_llm", None)
         if cached is not None and isinstance(cached, LLMClient):
@@ -1548,7 +1623,11 @@ class Agent:
                                  (user_input or "").encode("utf-8")
                              ).hexdigest()[:12],
                              config=_trace_config_snapshot(self.config),
-                             simple=bool(KernelLoop._is_simple_input(user_input)))
+                             simple=bool(KernelLoop._is_simple_input(user_input)),
+                             # harness/提示词版本指纹：把结果与「哪一版 harness」
+                             # 关联起来，RSI 采纳前后才有可比较的基线。
+                             prompt_hash=self._prompt_fingerprint(),
+                             harness_hash=self._harness_fingerprint())
             self._trace.stage(
                 "prefill", input_len=len(user_input or ""),
                 system_chars=len(getattr(self, "_pinned_system_prompt", "") or ""))
@@ -2506,22 +2585,46 @@ class Agent:
             "后续决策请按新 harness 执行。")
 
     def _rsi_improve_background(self, task: str, failure: str) -> None:
-        """shadow 模式后台改进（auto 触发）：不阻塞主对话，结果写日志。"""
+        """shadow 模式后台改进（auto 触发）：只提案，不自动改写 harness。
+
+        自动采纳意味着「模型在用户不知情时改掉自己的系统提示与护栏」——一条
+        被注入的失败信息就可能换来一份削弱安全约束的 harness。auto 模式因此
+        停留在 propose-only：改进结果写入经验库/台账，用户显式触发
+        ``rsi_improve``（或 UI 的采纳操作）才落盘。
+        """
         try:
             self._log(f"[rsi] auto improve triggered by failure: {failure[:120]}")
-            outcome = self.rsi_manager.improve(task, adopt=True)
-            self._note_rsi_adoption(outcome)
-            self._log(f"[rsi] {outcome.summary()}")
+            outcome = self.rsi_manager.improve(task, adopt=False)
+            self._log(f"[rsi] {outcome.summary()}（proposal only，未自动采纳）")
             try:
                 self._trace.emit("rsi", trigger="auto", ok=bool(outcome.ok),
                                  mode=outcome.mode, k=int(outcome.k),
-                                 adopted=bool(outcome.adopted),
+                                 adopted=False,
                                  kept_base=bool(outcome.kept_base),
                                  summary=outcome.summary()[:200])
             except Exception:
                 pass
         except Exception as e:  # pragma: no cover - defensive
             self._log(f"[rsi] background improve failed: {e}")
+
+    def _prompt_fingerprint(self) -> str:
+        """系统提示指纹：同一 harness/配置下恒定，便于按版本聚合 trace。"""
+        try:
+            return hashlib.sha1(
+                self._system_prompt().encode("utf-8")).hexdigest()[:12]
+        except Exception:  # pragma: no cover - 指纹失败不影响主流程
+            return ""
+
+    def _harness_fingerprint(self) -> str:
+        """harness 常驻内容指纹（不含 L1/L0 记忆，专指可编辑面）。"""
+        try:
+            from .harness_loader import harness_append
+            text = harness_append(
+                getattr(self.config, "harness_workspace", "")
+                or self.config.workspace)
+            return hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+        except Exception:  # pragma: no cover
+            return ""
 
     # ------------------------------------------------------------------
     def _system_prompt(self) -> str:

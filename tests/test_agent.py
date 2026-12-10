@@ -1863,3 +1863,52 @@ def test_system_prompt_budget_keeps_guardrails_first(config,
     assert "GUARDRAIL_SAFETY" in prompt          # 安全约束优先保留
     # 工具指引最先被牺牲：最多只剩被截断的一小段，而不是完整 800 次重复。
     assert prompt.count("TOOL_GUIDANCE_MARK") < 10
+
+
+def test_agent_wraps_fallback_llm_only_when_configured(config,
+                                                       recording_callbacks):
+    """配置了备用模型才包装；未配置时保持原客户端（mock/本地不受影响）。"""
+    from agent.llm_client import FallbackLLM
+
+    primary = LLMClient(base_url="https://api.example.com/v1",
+                        api_key="k", model="primary")
+    agent = Agent(llm=primary, config=config, callbacks=recording_callbacks)
+    try:
+        assert agent.llm is primary
+    finally:
+        agent.close()
+
+    config.fallback_base_url = "https://backup.example.com/v1"
+    config.fallback_api_key = "bk"
+    config.fallback_model = "backup"
+    agent2 = Agent(llm=primary, config=config, callbacks=recording_callbacks)
+    try:
+        assert isinstance(agent2.llm, FallbackLLM)
+        assert agent2.llm.primary is primary
+        assert agent2.llm.fallback.model == "backup"
+        assert agent2._owns_llm_wrapper is True
+    finally:
+        agent2.close()
+
+
+def test_session_snapshot_roundtrip(config, recording_callbacks):
+    """快照保存计划/工作记忆/最近原文，重建 Agent 后必须能恢复。"""
+    agent = Agent(llm=MockLLM([]), config=config,
+                  callbacks=recording_callbacks)
+    agent.session.set_plan({
+        "goal": "两步任务",
+        "steps": [{"id": "1", "title": "第一步", "status": "done"},
+                  {"id": "2", "title": "第二步", "status": "pending"}],
+    })
+    agent.session.working["checkpoint"] = "进度：已完成第一步"
+    agent.save_session_snapshot()
+
+    restored = Agent(llm=MockLLM([]), config=config,
+                     callbacks=recording_callbacks)
+    try:
+        assert restored.restore_session_snapshot() is True
+        assert restored.session.working.get("checkpoint") == "进度：已完成第一步"
+        open_steps = restored.session.plan_open_steps()
+        assert [s["title"] for s in open_steps] == ["第二步"]
+    finally:
+        restored.close()

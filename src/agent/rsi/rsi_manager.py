@@ -337,6 +337,10 @@ class RSIManager:
         """把采纳的 harness 树写回工作区 harness 目录，并提交 git。"""
         t0 = time.monotonic()
         root = surface.harness_dir(str(self.workspace))
+        # 落盘前再校验一次：改进链路里可能有绕过 validate 的路径（提案树
+        # 直接物化 / 外部调用），而这里一旦写入就是模型下次运行的系统提示。
+        # 安全不变量（禁止「跳过确认」类指令）也在这道校验里。
+        surface.validate(outcome.harness, auto_trigger=False)
         # 备份旧树（比 git 更直接的回退，git 不可用时也有兜底）。
         # 用纳秒而非秒：同一秒内连续两次采纳（auto 后台 + 显式指令）会让
         # int(time.time()) 撞名，copytree(dirs_exist_ok=True) 把两份备份合并

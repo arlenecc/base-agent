@@ -352,3 +352,107 @@ def test_chat_stream_aborts_backoff_when_cancelled(monkeypatch):
         list(client.chat_stream([{"role": "user", "content": "hi"}]))
 
     assert len(client._http.calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# FallbackLLM：可重试失败自动切换备用模型
+# ---------------------------------------------------------------------------
+
+def test_fallback_switches_on_retryable_error_before_events():
+    from agent.llm_client import FallbackLLM, LLMError
+
+    class _Primary:
+        def chat_stream(self, *a, **kw):
+            raise LLMError("429", status=429, retryable=True)
+            yield  # pragma: no cover
+
+    class _Fallback:
+        def chat_stream(self, *a, **kw):
+            yield StreamEvent("content", content="来自备用模型")
+            yield StreamEvent("done")
+
+        def close(self):
+            pass
+
+    switched = []
+    llm = FallbackLLM(_Primary(), _Fallback(),
+                      on_switch=lambda reason: switched.append(reason))
+    events = list(llm.chat_stream([{"role": "user", "content": "hi"}]))
+
+    assert "".join(e.content for e in events if e.type == "content") == "来自备用模型"
+    assert switched == ["429"]
+
+
+def test_fallback_not_used_after_content_emitted():
+    """已吐半段内容再切换会把两段输出拼在一起，必须直接抛错。"""
+    from agent.llm_client import FallbackLLM, LLMError
+
+    class _Primary:
+        def chat_stream(self, *a, **kw):
+            yield StreamEvent("content", content="半段")
+            raise LLMError("断流", retryable=True)
+
+    class _Fallback:
+        def __init__(self):
+            self.calls = 0
+
+        def chat_stream(self, *a, **kw):
+            self.calls += 1
+            yield StreamEvent("done")
+
+        def close(self):
+            pass
+
+    fb = _Fallback()
+    llm = FallbackLLM(_Primary(), fb)
+    with pytest.raises(LLMError):
+        list(llm.chat_stream([{"role": "user", "content": "hi"}]))
+    assert fb.calls == 0
+
+
+def test_fallback_not_used_on_non_retryable_error():
+    from agent.llm_client import FallbackLLM, LLMError
+
+    class _Primary:
+        def chat_stream(self, *a, **kw):
+            raise LLMError("bad request", status=400, retryable=False)
+            yield  # pragma: no cover
+
+    class _Fallback:
+        def __init__(self):
+            self.calls = 0
+
+        def chat_stream(self, *a, **kw):
+            self.calls += 1
+            yield StreamEvent("done")
+
+        def close(self):
+            pass
+
+    fb = _Fallback()
+    llm = FallbackLLM(_Primary(), fb)
+    with pytest.raises(LLMError):
+        list(llm.chat_stream([{"role": "user", "content": "hi"}]))
+    assert fb.calls == 0
+
+
+def test_fallback_cancel_check_proxies_to_both_clients():
+    from agent.llm_client import FallbackLLM
+
+    class _Client:
+        cancel_check = None
+
+        def chat_stream(self, *a, **kw):
+            yield StreamEvent("done")
+
+        def close(self):
+            pass
+
+    primary, fallback = _Client(), _Client()
+    llm = FallbackLLM(primary, fallback)
+    probe = lambda: True  # noqa: E731
+    llm.cancel_check = probe
+    assert primary.cancel_check is probe and fallback.cancel_check is probe
+    with pytest.raises(AttributeError):
+        _ = llm.model
+

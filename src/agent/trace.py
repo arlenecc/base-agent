@@ -26,11 +26,17 @@ from typing import Any, Dict, Optional
 
 _MAX_BYTES = 8 * 1024 * 1024
 _KEEP_ROTATIONS = 5
+# 跨天保留：按日分文件会无限累积；超过该天数的 trace 自动删除。
+_KEEP_DAYS = 30
 _ENV_DISABLE = "BASE_AGENT_TRACE"
 
 _SENSITIVE_KEY = re.compile(
     r"(api[_-]?key|token|secret|password|passwd|credential|authorization|cookie)",
     re.I)
+# token **用量计数**不是密钥：llm_step 的 prompt_tokens/total_tokens 等必须
+# 保持数值，否则成本与吞吐分析全部失效。仅当键名精确匹配且值为数值时放行。
+_USAGE_TOKEN_KEY = re.compile(
+    r"^(?:prompt|completion|total|reasoning|cached|input|output)?_?tokens$", re.I)
 _REDACTED = "***REDACTED***"
 
 
@@ -38,7 +44,9 @@ def _redact_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
     """trace 旁路也不能成为密钥泄漏通道。"""
     out: Dict[str, Any] = {}
     for k, v in fields.items():
-        if _SENSITIVE_KEY.search(str(k)):
+        if _USAGE_TOKEN_KEY.match(str(k)) and isinstance(v, (int, float)):
+            out[k] = v
+        elif _SENSITIVE_KEY.search(str(k)):
             out[k] = _REDACTED
         elif isinstance(v, dict):
             out[k] = _redact_fields(v)
@@ -66,6 +74,7 @@ class Tracer:
         self._run_id = 0
         self._dropped = 0
         self._session = uuid.uuid4().hex[:12]
+        self._cleaned_day = ""
 
     # ------------------------------------------------------------------
     def new_run(self) -> int:
@@ -98,6 +107,7 @@ class Tracer:
         if self._fh is not None:
             return
         self.dir.mkdir(parents=True, exist_ok=True)
+        self._cleanup_old()
         path = self._target()
         try:
             if path.exists() and path.stat().st_size >= _MAX_BYTES:
@@ -106,6 +116,23 @@ class Tracer:
             self._path = path
         except OSError:
             self._fh = None
+
+    def _cleanup_old(self) -> None:
+        """每天最多一次：删除超过 _KEEP_DAYS 的按日 trace（含轮转文件）。"""
+        today = time.strftime("%Y-%m-%d")
+        if self._cleaned_day == today:
+            return
+        self._cleaned_day = today
+        cutoff = time.time() - _KEEP_DAYS * 86400
+        try:
+            for p in self.dir.glob("trace-*.jsonl*"):
+                try:
+                    if p.stat().st_mtime < cutoff:
+                        p.unlink()
+                except OSError:
+                    continue
+        except OSError:
+            pass
 
     def _rotate(self, path: Path) -> None:
         for i in range(_KEEP_ROTATIONS - 1, 0, -1):
