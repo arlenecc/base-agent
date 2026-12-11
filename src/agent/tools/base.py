@@ -433,7 +433,8 @@ class ToolRegistry:
     )
 
     def __init__(self, config: AgentConfig, callbacks: "Any",
-                 aux_llm_getter: "Any" = None, *, only: Optional[Sequence[str]] = None,
+                 aux_llm_getter: "Any" = None, llm_getter: "Any" = None, *,
+                 only: Optional[Sequence[str]] = None,
                  connect_mcp: bool = True):
         self.config = config
         self.callbacks = callbacks
@@ -441,6 +442,8 @@ class ToolRegistry:
         # 辅助模型客户端惰性获取器：由 Agent 注入（aux 在运行时才加载/可卸载），
         # RAG 工具用它把检索分片交给辅助模型先归纳精简。为 None 时跳过精简。
         self._aux_llm_getter = aux_llm_getter
+        # 主模型惰性 getter：Knowledge Wiki 在辅助模型不可用时用它做隔离 KV 兜底。
+        self._llm_getter = llm_getter
         # ``only``：只注册这些工具（RSI 编辑器/选择器会话用——它们只需要
         # file_tools，不该拿到 shell/code/RAG，也不必为每次会话新建 RAG 引擎）。
         # None = 全量注册。``connect_mcp``：后台会话（回放/编辑）不连 MCP——
@@ -811,8 +814,11 @@ class ToolRegistry:
                     self.config, "rag_reading_semantic_threshold", 0.55)),
                 embed_background=bool(getattr(
                     self.config, "rag_embed_background", True)),
-                # RAG 检索模式三选一（vector/fast/decision）+ 决策判定参数。
+                # RAG 检索模式四选一（vector/fast/decision/wiki）+ 决策判定参数。
                 rag_mode=str(getattr(self.config, "rag_mode", "vector") or "vector"),
+                rag_wiki_dir=str(getattr(self.config, "rag_wiki_dir", "") or ""),
+                wiki_aux_llm_getter=getattr(self, "_aux_llm_getter", None),
+                wiki_main_llm_getter=getattr(self, "_llm_getter", None),
                 rag_decision_model_backend=str(getattr(
                     self.config, "rag_decision_model_backend", "mlx-vlm") or "mlx-vlm"),
                 rag_decision_model_path=str(getattr(

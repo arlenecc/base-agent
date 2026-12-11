@@ -704,6 +704,10 @@ class RAGEngine:
         embed_background: bool = True,
         # ---- 决策判定模式（rag_mode="decision" 时生效）----
         rag_mode: str = "vector",
+        # ---- Knowledge Wiki 模式（rag_mode="wiki" 时生效）----
+        rag_wiki_dir: str = "",
+        wiki_aux_llm_getter=None,
+        wiki_main_llm_getter=None,
         rag_decision_model_backend: str = "mlx-vlm",
         rag_decision_model_path: str = "",
         rag_decision_coarse_k: int = 50,
@@ -848,8 +852,13 @@ class RAGEngine:
         # 决策判定模式参数（rag_mode="decision" 时 search 走 BM25 粗筛 + 核心
         # 句 + 决策模型判定）。在此夹紧，防止手改 config 越界。
         self._rag_mode = str(rag_mode or "vector").strip().lower()
-        if self._rag_mode not in ("vector", "fast", "decision"):
+        if self._rag_mode not in ("vector", "fast", "decision", "wiki"):
             self._rag_mode = "vector"
+        # Wiki 词条目录与模型 getter：辅助模型优先，主模型用隔离 KV 兜底。
+        self._rag_wiki_dir = (str(rag_wiki_dir or "").strip()
+                              or os.path.join(workspace, "wiki"))
+        self._wiki_aux_llm_getter = wiki_aux_llm_getter
+        self._wiki_main_llm_getter = wiki_main_llm_getter
         # 阅读模式与检索模式强绑定：fast（极速检索）固定走 ColBERT 阅读模式；
         # vector/decision 即使旧配置里 rag_reading_mode_enabled=True 也不生效。
         self._reading_mode = bool(reading_mode) and self._rag_mode == "fast"
@@ -873,7 +882,8 @@ class RAGEngine:
         # 崩溃/停止恢复：defer 异步填充模式下库中若有未嵌入占位行（上次
         # 同步后应用退出/回填被停），启动引擎时自动续填。幂等：无 pending
         # 或线程已运行时不动作。
-        if not self._reading_mode and self._embed_background:
+        if (not self._reading_mode and self._rag_mode != "wiki"
+                and self._embed_background):
             try:
                 self._get_store().start_backfill()
             except Exception as e:
@@ -902,6 +912,11 @@ class RAGEngine:
     @property
     def reading_mode(self) -> bool:
         return self._reading_mode
+
+    @property
+    def rag_mode(self) -> str:
+        """当前检索模式（vector / fast / decision / wiki）。"""
+        return self._rag_mode
 
     def _pipeline_signature(self) -> str:
         """入库管线签名：模式/量化/切片参数/模型/预处理版本变化时强制重跑。
@@ -3130,6 +3145,9 @@ class RAGEngine:
         """
         if self._reading_mode:
             return self._reading_search(query, top_k=top_k, source=source)
+        # Knowledge Wiki：完全绕开向量库/KG，走 Markdown 词条 + FTS5 BM25。
+        if self._rag_mode == "wiki":
+            return self._wiki_search(query, top_k=top_k, source=source)
         # 知识图谱策略（local/global/hybrid/mix）对所有 RAG 模式生效：
         # 向量检索 / 极速检索 / 决策判定 / 多分区联合共用同一条图谱；
         # 图谱未构建或无召回时回退到基线检索（_base_search）。
@@ -3143,6 +3161,44 @@ class RAGEngine:
             logger.info("  └─ KG 策略 %s 无结果/不可用，回退基线原文检索",
                         self._kg_strategy)
         return self._base_search(query, top_k=top_k, source=source)
+
+    def _wiki_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        source: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Knowledge Wiki 模式：确保 wiki 最新 → FTS5 BM25 → Markdown 原文。"""
+        from .wiki_index import WikiBuilder, WikiStore
+
+        t0 = time.monotonic()
+        builder = WikiBuilder(
+            self._rag_wiki_dir, self._markdown_dir,
+            aux_llm_getter=self._wiki_aux_llm_getter,
+            main_llm_getter=self._wiki_main_llm_getter)
+        try:
+            stats = builder.ensure_built()
+        except Exception as e:
+            logger.warning("RAG Wiki 构建失败，尝试读取已有索引: %s", e)
+            stats = {"client": "failed"}
+        logger.info(
+            "🔍 Wiki 模式检索: query=%r top_k=%d 构建=%d/跳过=%d 模型=%s",
+            query[:80], top_k, stats.get("built", 0),
+            stats.get("skipped", 0), stats.get("client", "unknown"))
+        organized = stats.get("organized") or {}
+        findings = organized.get("findings") or {}
+        hard_findings = {k: v for k, v in findings.items()
+                         if k != "oversized" and v}
+        if hard_findings:
+            logger.warning("  ├─ Wiki 质检发现待处理项: %s", hard_findings)
+        elif stats.get("lint_summary"):
+            logger.info("  ├─ Wiki 质检通过（仅记录摘要）")
+        results = WikiStore(self._rag_wiki_dir).search(
+            query, top_k=top_k, source=source)
+        logger.info(
+            "  └─ Wiki 检索完成: %d 条 (%.3fs)",
+            len(results), time.monotonic() - t0)
+        return results
 
     def _base_search(
         self,

@@ -694,6 +694,7 @@ class Agent:
         self.tools = tool_registry or ToolRegistry(
             config=config, callbacks=callbacks,
             aux_llm_getter=lambda: getattr(self, "aux_llm", None),
+            llm_getter=lambda: getattr(self, "llm", None),
         )
         # 参数错误时的约束解码重试钩子：只在签名预检失败的异常路径触发，
         # 正常对话/正常工具调用零影响。用主模型 client（工具调用是主模型行为）。

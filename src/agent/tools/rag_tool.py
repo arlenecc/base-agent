@@ -78,6 +78,15 @@ def _reading_enabled(engine: Any, config: Any) -> bool:
             .strip().lower() == "fast")
 
 
+def _wiki_enabled(engine: Any, config: Any) -> bool:
+    """wiki 模式以引擎为准；config 只作兼容兜底。"""
+    mode = getattr(engine, "rag_mode", None)
+    if mode is not None:
+        return str(mode).strip().lower() == "wiki"
+    return (str(getattr(config, "rag_mode", "vector") or "vector")
+            .strip().lower() == "wiki")
+
+
 def _is_graph_item(item: Dict[str, Any]) -> bool:
     return item.get("kind") in _GRAPH_KINDS
 
@@ -286,6 +295,27 @@ class RagSearchTool(Tool):
         try:
             # 先取重排后的原始分片（含完整 text，未截断），供辅助模型通读归纳。
             chunks = self._engine.search(query, top_k=top_k, source=source or None)
+            # Wiki 模式：直接把命中词条的 Markdown 原文注入上下文（不做
+            # 核心句/图谱格式加工），让模型基于原文总结；原文同时作气泡展示。
+            if _wiki_enabled(self._engine, cfg):
+                if chunks:
+                    blocks = [
+                        f"--- wiki: {c.get('file_path') or c.get('source') or ''} "
+                        f"(score={c.get('score', 0):.4f}) ---\n"
+                        f"{c.get('text') or ''}"
+                        for c in chunks
+                    ]
+                    output = (
+                        f"Wiki 模式已召回 {len(blocks)} 个词条，以下为 Markdown 原文，"
+                        "请据此总结/回答，不要编造未给出的内容：\n\n"
+                        + "\n\n".join(blocks))
+                else:
+                    output = (
+                        "Wiki 模式未召回匹配词条。请提示用户换一个更具体的问题，"
+                        "或先同步知识库以构建 wiki 词条，不要编造内容。")
+                return ToolResult(
+                    success=True, output=_cap_output(output),
+                    attachments=_chunk_attachments(chunks))
             # 检索阅读模式：所有召回切片都抽取核心观点句后注入，保证覆盖面；
             # 完整原文仍作为可点击气泡附在回复末尾。
             if reading_mode:

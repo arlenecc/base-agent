@@ -71,16 +71,18 @@ _OCR_VISION_VALUE_TO_DISPLAY = {
     "fast": "快速 (fast)",
 }
 
-# RAG 检索模式（三选一）与决策模型后端：显示标签 ↔ 内部值。
+# RAG 检索模式（四选一）与决策模型后端：显示标签 ↔ 内部值。
 _RAG_MODE_DISPLAY_TO_VALUE = {
     "向量检索模式": "vector",
     "极速检索模式": "fast",
     "决策判定模式": "decision",
+    "wiki模式": "wiki",
 }
 _RAG_MODE_VALUE_TO_DISPLAY = {
     "vector": "向量检索模式",
     "fast": "极速检索模式",
     "decision": "决策判定模式",
+    "wiki": "wiki模式",
 }
 _DECISION_BACKEND_DISPLAY_TO_VALUE = {
     "MLX-VLM": "mlx-vlm", "VALEN": "valen",
@@ -1309,6 +1311,7 @@ class SyncKnowledgeWorker(QThread):
                 # RAG 检索模式三选一 + 决策判定参数（检索期消费；同步管线与
                 # normal 一致，签名沿用，不触发重建）。
                 rag_mode=str(getattr(self._config, "rag_mode", "vector") or "vector"),
+                rag_wiki_dir=str(getattr(self._config, "rag_wiki_dir", "") or ""),
                 rag_decision_model_backend=str(getattr(
                     self._config, "rag_decision_model_backend", "mlx-vlm") or "mlx-vlm"),
                 rag_decision_model_path=str(getattr(
@@ -2581,19 +2584,21 @@ class MainWindow(QMainWindow):
         r.addWidget(QLabel("检索模式"))
         r.addSpacing(8)
         self.rag_mode_combo = _combo(
-            ["向量检索模式", "极速检索模式", "决策判定模式"], 150)
+            ["向量检索模式", "极速检索模式", "决策判定模式", "wiki模式"], 150)
         self.rag_mode_combo.setCurrentText(_RAG_MODE_VALUE_TO_DISPLAY.get(
             str(getattr(self.config, "rag_mode", "vector") or "vector"),
             "向量检索模式"))
         self.rag_mode_combo.setToolTip(
-            "RAG 检索召回路径三选一：\n"
+            "RAG 检索召回路径四选一：\n"
             "· 向量检索模式（默认）：Embedding 向量 + BM25 混合召回 + Reranker 精排；\n"
             "· 极速检索模式：固定使用检索阅读模式（ColBERT 长文档旁路），\n"
             "  大库显著更快；选中即启用，无需额外开关；\n"
             "· 决策判定模式：BM25 粗筛 → 字符级 BM25 选核心句 → 本地决策模型逐片\n"
             "  判定相关性，返回 TopN 相关切片（不走向量检索与 Reranker）。\n"
+            "· wiki模式：把知识库整理成 Markdown 词条（<workspace>/wiki/），\n"
+            "  以 SQLite FTS5 BM25 加权检索，命中后返回词条 Markdown 原文。\n"
             "切换模式后点「应用配置」生效；极速模式自动开启阅读模式，\n"
-            "向量/决策模式自动关闭阅读模式。")
+            "向量/决策/wiki 模式自动关闭阅读模式。")
         r.addWidget(self.rag_mode_combo)
         r.addStretch(1)
         klay.addLayout(r)
@@ -2839,6 +2844,23 @@ class MainWindow(QMainWindow):
         r.addStretch(1)
         dlay.addLayout(r)
         klay.addWidget(self.rag_decision_w)
+
+        # ---- Wiki 模式组：无额外模型参数，首次检索时按需构建 wiki 索引 ----
+        self.rag_wiki_w = QGroupBox("Wiki 模式")
+        wlay = QVBoxLayout(self.rag_wiki_w)
+        wlay.setContentsMargins(10, 8, 10, 8)
+        wlay.setSpacing(6)
+        wiki_hint = QLabel(
+            "检索路径：知识库 Markdown → Wiki 词条（YAML frontmatter + [[双链]]）"
+            " → 质检/组织（重复合并、stub 清理、_index.md / SKILL.md）"
+            " → <workspace>/wiki/ → SQLite FTS5 BM25"
+            "（title 10 / tags 5 / links 3 / body 1）。\n"
+            "构建时运行 10 类 wiki_lint 检查；优先辅助模型，不可用时主模型隔离 KV 兜底。"
+            "命中后返回词条 Markdown 原文供模型总结。")
+        wiki_hint.setWordWrap(True)
+        wlay.addWidget(wiki_hint)
+        klay.addWidget(self.rag_wiki_w)
+
         self.rag_mode_combo.currentTextChanged.connect(
             lambda _t: self._sync_rag_mode_controls())
         self._sync_rag_mode_controls()
@@ -3420,6 +3442,7 @@ class MainWindow(QMainWindow):
             "vector": getattr(self, "rag_vector_w", None),
             "fast": getattr(self, "rag_fast_w", None),
             "decision": getattr(self, "rag_decision_w", None),
+            "wiki": getattr(self, "rag_wiki_w", None),
         }
         for key, widget in groups.items():
             if widget is not None:

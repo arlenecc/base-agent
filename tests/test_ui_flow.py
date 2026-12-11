@@ -910,16 +910,25 @@ def test_rag_mode_combo_switches_group_visibility(qtbot, tmp_path, monkeypatch):
     assert vis(win.rag_vector_w)
     assert not vis(win.rag_fast_w)
     assert not vis(win.rag_decision_w)
+    assert not vis(win.rag_wiki_w)
     # 切到决策判定模式
     win.rag_mode_combo.setCurrentText("决策判定模式")
     assert not vis(win.rag_vector_w)
     assert not vis(win.rag_fast_w)
     assert vis(win.rag_decision_w)
+    assert not vis(win.rag_wiki_w)
     # 切到极速检索模式
     win.rag_mode_combo.setCurrentText("极速检索模式")
     assert not vis(win.rag_vector_w)
     assert vis(win.rag_fast_w)
     assert not vis(win.rag_decision_w)
+    assert not vis(win.rag_wiki_w)
+    # 切到 wiki 模式（第四种选项）
+    win.rag_mode_combo.setCurrentText("wiki模式")
+    assert not vis(win.rag_vector_w)
+    assert not vis(win.rag_fast_w)
+    assert not vis(win.rag_decision_w)
+    assert vis(win.rag_wiki_w)
 
 
 def test_partition_rows_add_copy_mutex_roundtrip(qtbot, tmp_path, monkeypatch):

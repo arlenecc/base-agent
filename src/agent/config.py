@@ -169,11 +169,14 @@ class AgentConfig:
     # 不切分，句子级切分才有 1% overlap。
     rag_reading_chunk_max: int = 3000
     rag_reading_chunk_min: int = 2500
-    # ---- RAG 检索模式（三选一，UI 下拉驱动）----
+    # ---- RAG 检索模式（四选一，UI 下拉驱动）----
     # vector（默认）= 原向量+BM25+reranker 流程；fast = 极速检索（强制开启
     # 二值量化粗筛两段式）；decision = 决策判定模式（BM25 粗筛 → 字符级
-    # BM25 选核心句 → 本地决策模型逐片判定相关性，返回 TopN）。
+    # BM25 选核心句 → 本地决策模型逐片判定相关性，返回 TopN）；wiki =
+    # Knowledge Wiki 模式（Markdown 词条 + SQLite FTS5 BM25 加权检索）。
     rag_mode: str = "vector"
+    # Wiki 根目录；留空 = <workspace>/wiki。词条 Markdown 与 FTS5 索引均在此。
+    rag_wiki_dir: str = ""
     # 决策判定模式的模型后端：mlx-vlm（默认，Meteor readout 头协议）、
     # mlx-lm / gguf（生成式输出 0-100 相关性数字）。
     rag_decision_model_backend: str = "mlx-vlm"
@@ -584,7 +587,7 @@ class AgentConfig:
                    "rag_ocr_vision_level",
                    "rag_mcp_scope", "rag_kg_strategy", "rag_kg_extractor",
                    "rag_reading_model_dir",
-                   "rag_mode", "rag_decision_model_backend",
+                   "rag_mode", "rag_wiki_dir", "rag_decision_model_backend",
                    "rag_decision_model_path", "rag_partitions",
                    "rsi_mode")
     _BOOL_FIELDS = ("rag_rerank_enabled", "rag_auto_ingest", "always_confirm_code",
@@ -854,8 +857,9 @@ class AgentConfig:
             min_score = 0.61
         self.rag_reading_min_score = min(0.95, max(0.0, min_score))
         # RAG 检索模式归一：手改 config.json 写非法值时回退向量检索模式。
-        if self.rag_mode not in ("vector", "fast", "decision"):
+        if self.rag_mode not in ("vector", "fast", "decision", "wiki"):
             self.rag_mode = "vector"
+        self.rag_wiki_dir = str(self.rag_wiki_dir or "")
         # 决策判定模式参数归一：UI 只提供固定选项，非法值回退默认。
         if self.rag_decision_model_backend not in ("mlx-vlm", "valen",
                                                    "mlx-lm", "gguf"):
