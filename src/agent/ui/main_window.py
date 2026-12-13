@@ -1015,7 +1015,9 @@ class BuildKGWorker(QThread):
                 rerank_enabled=False,
                 chunk_size=getattr(self._config, "rag_chunk_size", 800),
                 chunk_overlap=getattr(self._config, "rag_chunk_overlap", 50),
-                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.10),
+                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.05),
+                semantic_threshold=getattr(
+                    self._config, "rag_chunk_semantic_threshold", 0.55),
                 use_semantic=getattr(self._config, "rag_chunk_semantic", True),
                 clamp_model=effective_embedding_model(self._config),
                 # 多知识分区：各分区的切片一并抽取，统一进同一张图谱
@@ -1144,7 +1146,9 @@ class ConsolidateKGWorker(QThread):
                 rerank_enabled=False,
                 chunk_size=getattr(self._config, "rag_chunk_size", 800),
                 chunk_overlap=getattr(self._config, "rag_chunk_overlap", 50),
-                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.10),
+                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.05),
+                semantic_threshold=getattr(
+                    self._config, "rag_chunk_semantic_threshold", 0.55),
                 use_semantic=getattr(self._config, "rag_chunk_semantic", True),
                 clamp_model=effective_embedding_model(self._config),
             )
@@ -1277,7 +1281,9 @@ class SyncKnowledgeWorker(QThread):
                 # _clamp_chunk_size_to_model_window 兜底，但这里仍尊重用户配置）。
                 chunk_size=getattr(self._config, "rag_chunk_size", 800),
                 chunk_overlap=getattr(self._config, "rag_chunk_overlap", 50),
-                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.10),
+                overlap_percent=getattr(self._config, "rag_chunk_overlap_percent", 0.05),
+                semantic_threshold=getattr(
+                    self._config, "rag_chunk_semantic_threshold", 0.55),
                 use_semantic=getattr(self._config, "rag_chunk_semantic", True),
                 # 窗口夹紧用实际生效的本地模型（local 模式取 local_embedding_model），
                 # 避免 rag_embedding_model 的遗留值（如 bge 目录名）把 800 夹成 510。
@@ -1312,6 +1318,20 @@ class SyncKnowledgeWorker(QThread):
                 # normal 一致，签名沿用，不触发重建）。
                 rag_mode=str(getattr(self._config, "rag_mode", "vector") or "vector"),
                 rag_wiki_dir=str(getattr(self._config, "rag_wiki_dir", "") or ""),
+                wiki_two_stage=bool(getattr(
+                    self._config, "rag_wiki_two_stage", True)),
+                wiki_refine_delay_seconds=float(getattr(
+                    self._config, "rag_wiki_refine_delay_seconds", 2.0) or 0),
+                wiki_refine_batch=int(getattr(
+                    self._config, "rag_wiki_refine_batch", 10) or 10),
+                wiki_dream_enabled=bool(getattr(
+                    self._config, "rag_wiki_dream_enabled", True)),
+                wiki_dream_interval_hours=float(getattr(
+                    self._config, "rag_wiki_dream_interval_hours", 24.0) or 0),
+                wiki_dream_sample_size=int(getattr(
+                    self._config, "rag_wiki_dream_sample_size", 5) or 0),
+                wiki_dream_max_patches=int(getattr(
+                    self._config, "rag_wiki_dream_max_patches", 10) or 0),
                 rag_decision_model_backend=str(getattr(
                     self._config, "rag_decision_model_backend", "mlx-vlm") or "mlx-vlm"),
                 rag_decision_model_path=str(getattr(
@@ -1965,6 +1985,13 @@ class MainWindow(QMainWindow):
                     and getattr(self._agent, "tools", None) is not None)
                 else None),
             get_shared_aux=lambda: getattr(self, "_aux_llm", None),
+            wiki_refresh=lambda: (
+                self._agent.tools.get_rag_engine().refresh_wiki()
+                if (getattr(self, "_agent", None) is not None
+                    and getattr(self._agent, "tools", None) is not None
+                    and getattr(self._agent.tools, "get_rag_engine", None)
+                    is not None)
+                else None),
             is_idle=lambda: (
                 not self._busy
                 and not self._sync_active
@@ -2856,6 +2883,9 @@ class MainWindow(QMainWindow):
             " → <workspace>/wiki/ → SQLite FTS5 BM25"
             "（title 10 / tags 5 / links 3 / body 1）。\n"
             "构建时运行 10 类 wiki_lint 检查；优先辅助模型，不可用时主模型隔离 KV 兜底。"
+            "两阶段生成：先按目录/章节摘要/全书摘要快速出 draft，再后台用全切片"
+            "细化 final；双轨检索命中的文档进入热点优先队列，dreaming 空闲时也"
+            "按热点优先推进，抽检回补关键事实。"
             "命中后返回词条 Markdown 原文供模型总结。")
         wiki_hint.setWordWrap(True)
         wlay.addWidget(wiki_hint)
@@ -4658,7 +4688,8 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             ok, msg = RAGEngine.delete_partition_data(
-                self.config.workspace, name, is_default)
+                self.config.workspace, name, is_default,
+                wiki_root=str(getattr(self.config, "rag_wiki_dir", "") or ""))
         except Exception as e:
             ok, msg = False, f"{type(e).__name__}: {e}"
         finally:
@@ -6525,11 +6556,13 @@ class MainWindow(QMainWindow):
         atts, self._turn_attachments = self._turn_attachments, []
         if not atts:
             return
-        # 同一片可能被多轮检索命中：按 (source, chunk_index) 聚合，保留首次
-        # 出现的文本与顺序，``used`` 标记取并集（任一次模型参考过就算）。
+        # 同一片可能被多轮检索命中：按 (kind, source, chunk_index) 聚合。
+        # kind 必须参与 key —— wiki 双轨检索里同一原切片既可能是「原文切片」
+        # 也可能是「来源切片」，用户要求三类气泡都可点开查看。
         merged: Dict[tuple, Dict[str, Any]] = {}
         for att in atts:
-            key = (att.get("source") or "", att.get("chunk_index"))
+            key = (att.get("kind") or "chunk", att.get("source") or "",
+                   att.get("chunk_index"))
             cur = merged.get(key)
             if cur is None:
                 merged[key] = dict(att)
@@ -6545,7 +6578,11 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 idx_s = "?"
             doc = os.path.basename(att.get("source") or "") or "文档"
-            label = f"📄 {doc} · 第 {idx_s} 片"
+            prefix = str(att.get("label") or "参考切片")
+            if att.get("kind") == "wiki":
+                label = f"📖 {prefix} · {doc}"
+            else:
+                label = f"📄 {prefix} · {doc} · 第 {idx_s} 片"
             if att.get("used"):
                 label += " · 已参考"
             links.append(

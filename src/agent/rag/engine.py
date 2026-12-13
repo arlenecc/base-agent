@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from contextlib import contextmanager
 import os
 import queue
 import shutil
@@ -389,6 +390,10 @@ def _source_fingerprint(path: str, size: Optional[int] = None) -> str:
         return ""
 
 
+def _safe_text_value(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
 def _escape_like(s: str) -> str:
     """Escape a value used inside a SQL ``LIKE`` literal (with ``ESCAPE '\\'``).
 
@@ -674,6 +679,7 @@ class RAGEngine:
         chunk_overlap: int = 50,
         min_chunk_size: int = 100,
         overlap_percent: float = 0.05,
+        semantic_threshold: float = 0.55,
         use_semantic: bool = True,
         rerank_model: str = DEFAULT_RERANK_MODEL,
         rerank_enabled: bool = True,
@@ -706,6 +712,13 @@ class RAGEngine:
         rag_mode: str = "vector",
         # ---- Knowledge Wiki 模式（rag_mode="wiki" 时生效）----
         rag_wiki_dir: str = "",
+        wiki_two_stage: bool = True,
+        wiki_refine_delay_seconds: float = 2.0,
+        wiki_refine_batch: int = 10,
+        wiki_dream_enabled: bool = True,
+        wiki_dream_interval_hours: float = 24.0,
+        wiki_dream_sample_size: int = 5,
+        wiki_dream_max_patches: int = 10,
         wiki_aux_llm_getter=None,
         wiki_main_llm_getter=None,
         rag_decision_model_backend: str = "mlx-vlm",
@@ -762,6 +775,11 @@ class RAGEngine:
         self._chunk_overlap = chunk_overlap
         self._min_chunk_size = min_chunk_size
         self._overlap_percent = overlap_percent
+        try:
+            threshold = float(semantic_threshold)
+        except (TypeError, ValueError):
+            threshold = 0.55
+        self._semantic_threshold = min(0.55, max(0.15, threshold))
         # 语义切片总开关：False 时 chunk_documents 直接走确定性递归分片，不加载
         # 任何嵌入模型（离线 / 追求确定性 / 不希望语义切片场景）。
         self._use_semantic = bool(use_semantic)
@@ -846,6 +864,7 @@ class RAGEngine:
             threshold = 0.55
         self._reading_semantic_threshold = min(0.55, max(0.15, threshold))
         self._reading_store: Optional[Any] = None
+        self._reading_stores: Dict[str, Any] = {}
         self._reading_store_lock = threading.Lock()
         # 可注入的切片编码器（测试用；生产默认惰性取 model2vec）。
         self._reading_chunk_encoder: Any = None
@@ -857,6 +876,19 @@ class RAGEngine:
         # Wiki 词条目录与模型 getter：辅助模型优先，主模型用隔离 KV 兜底。
         self._rag_wiki_dir = (str(rag_wiki_dir or "").strip()
                               or os.path.join(workspace, "wiki"))
+        self._wiki_two_stage = bool(wiki_two_stage)
+        self._wiki_refine_delay_seconds = float(
+            wiki_refine_delay_seconds or 0)
+        self._wiki_refine_batch = max(1, int(wiki_refine_batch or 10))
+        self._wiki_dream_enabled = bool(wiki_dream_enabled)
+        self._wiki_dream_interval_hours = float(wiki_dream_interval_hours or 0)
+        self._wiki_dream_sample_size = int(wiki_dream_sample_size or 0)
+        self._wiki_dream_max_patches = int(wiki_dream_max_patches or 0)
+        # wiki 溯源/调度状态按分区隔离；键为 slug（默认分区用空串）。
+        self._wiki_source_chunks_index: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        self._wiki_refine_lock = threading.Lock()
+        self._wiki_refine_threads: Dict[str, threading.Thread] = {}
+        self._wiki_last_refresh: Dict[str, float] = {}
         self._wiki_aux_llm_getter = wiki_aux_llm_getter
         self._wiki_main_llm_getter = wiki_main_llm_getter
         # 阅读模式与检索模式强绑定：fast（极速检索）固定走 ColBERT 阅读模式；
@@ -931,7 +963,8 @@ class RAGEngine:
                 f"th{self._reading_semantic_threshold:.4f}:"
                 f"m{_reading_model_signature(self._reading_model_dir)}")
 
-    def _get_reading_store(self, force: bool = False):
+    def _get_reading_store(self, force: bool = False,
+                           partition: Optional[str] = None):
         """检索阅读模式的 ColBERT 三表 store（与 doc_search_tool 共享实例）。
 
         ``force=True`` 供模式切换迁移使用：普通模式下也要拿到 store 以
@@ -939,6 +972,18 @@ class RAGEngine:
         """
         if not self._reading_mode and not force:
             return None
+        if partition:
+            # 分区 fast 库独立存放：避免多库 ColBERT 切片混在一个 workspace 库。
+            key = self._partition_slug(partition)
+            with self._reading_store_lock:
+                store = self._reading_stores.get(key)
+                if store is None:
+                    from .colbert_store import get_store_for_workspace
+                    store = get_store_for_workspace(
+                        self._workspace, model_dir=self._reading_model_dir,
+                        state_dir=self._rag_dir_for(partition))
+                    self._reading_stores[key] = store
+                return store
         if self._reading_store is None:
             with self._reading_store_lock:
                 if self._reading_store is None:
@@ -962,7 +1007,7 @@ class RAGEngine:
             text, title=title, encoder=encoder,
             max_chars=self._reading_chunk_max,
             min_chars=self._reading_chunk_min,
-            overlap_ratio=0.01,
+            overlap_ratio=0.05,
             semantic_threshold=self._reading_semantic_threshold)
         return [{"source": source, "chunk_index": i, "text": c.content}
                 for i, c in enumerate(chunks) if c.content.strip()]
@@ -971,7 +1016,9 @@ class RAGEngine:
                                on_batch=None,
                                is_cancelled=None) -> int:
         """按文件分组把切片写入 ColBERT 三表（不经过 VectorStore embedding）。"""
-        store = self._get_reading_store()
+        active = self._active_partition.get("name") if self._active_partition else None
+        store = (self._get_reading_store(partition=active) if active
+                 else self._get_reading_store())
         if store is None:
             raise RuntimeError("检索阅读模式 store 不可用")
         total_added = 0
@@ -1739,6 +1786,9 @@ class RAGEngine:
             aggregate["partitions"] = details
             return aggregate
         finally:
+            # 切片已变化：下次 wiki 构建必须重取溯源索引，并立即允许重建 wiki。
+            self._wiki_source_chunks_index.clear()
+            self._wiki_last_refresh.clear()
             # 无论正常结束/取消/异常/提前 return 都要释放解析单例：agent 的
             # rag_ingest 工具路径不会调 close()（引擎长期持有），不释放会让
             # docling 池 + OCR + ovis 常驻到会话结束（数 GB）。
@@ -2185,13 +2235,33 @@ class RAGEngine:
                                     # 模式切换迁移：先清旧模式库，再写新模式
                                     self._migrate_stale_mode_data(
                                         filepath, _mode_switch_prev.get(filepath))
-                                    # 目录缩略版：直接采用 ebooklib 目录树
+                                    # 目录缩略版：直接采用 ebooklib 目录树。
+                                    # 摘要不能用带 toc_digest 前缀的 cleaned 再
+                                    # extract_chapters（会把书名/目录当章节），
+                                    # 显式传入 ebook_parser 切好的真实章节。
+                                    summary_chapters = []
+                                    for chap_md in book.get("chapters") or []:
+                                        lines = (chap_md or "").splitlines()
+                                        head = next(
+                                            (ln.strip().lstrip("#").strip()
+                                             for ln in lines if ln.strip()), "")
+                                        text = "\n".join(lines[1:]).strip()
+                                        level = 2
+                                        for toc in book.get("toc_chapters") or []:
+                                            if str(toc.get("title") or "").strip() == head:
+                                                level = int(toc.get("level") or 2)
+                                                break
+                                        summary_chapters.append({
+                                            "title": head, "level": level,
+                                            "text": text,
+                                        })
                                     try:
                                         self.build_and_store_digest(
                                             rel_path, cleaned, md_path=md_path,
                                             digest=book["toc_digest"],
                                             chapters=book["toc_chapters"],
                                             source=filepath,
+                                            summary_chapters=summary_chapters,
                                         )
                                         _log("    ├─ 目录缩略版已生成 (ebooklib 目录树, %d 章)", len(book["toc_chapters"]))
                                     except Exception as e:
@@ -2217,9 +2287,10 @@ class RAGEngine:
                                                     [{"source": filepath, "text": ch}],
                                                     chunk_size=self._chunk_size,
                                                     chunk_overlap=self._chunk_overlap,
-                                                    min_chunk_size=self._min_chunk_size,
-                                                    overlap_percent=self._overlap_percent,
-                                                    use_semantic=self._use_semantic,
+                                            min_chunk_size=self._min_chunk_size,
+                                            overlap_percent=self._overlap_percent,
+                                            semantic_threshold=self._semantic_threshold,
+                                            use_semantic=self._use_semantic,
                                                 ))
                                         # 直通片与各章二次切分混在一起，短章节还必须与
                                         # 相邻片合并——否则「只有标题/一句话」的章节会
@@ -2478,6 +2549,7 @@ class RAGEngine:
                                     chunk_overlap=self._chunk_overlap,
                                     min_chunk_size=self._min_chunk_size,
                                     overlap_percent=self._overlap_percent,
+                                    semantic_threshold=self._semantic_threshold,
                                     use_semantic=self._use_semantic,
                                     # 语义切片强制走 model2vec 静态嵌入（见 semantic_chunker）：
                                     # 不把检索用的 nomic EF 透传下去，避免 worker 切片线程与
@@ -3144,6 +3216,9 @@ class RAGEngine:
         特定文档的细节）。
         """
         if self._reading_mode:
+            if len(self._enabled_partitions()) >= 2:
+                return self._multi_partition_reading_search(
+                    query, top_k=top_k, source=source)
             return self._reading_search(query, top_k=top_k, source=source)
         # Knowledge Wiki：完全绕开向量库/KG，走 Markdown 词条 + FTS5 BM25。
         if self._rag_mode == "wiki":
@@ -3162,29 +3237,266 @@ class RAGEngine:
                         self._kg_strategy)
         return self._base_search(query, top_k=top_k, source=source)
 
-    def _wiki_search(
-        self,
-        query: str,
-        top_k: int = 5,
-        source: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """Knowledge Wiki 模式：确保 wiki 最新 → FTS5 BM25 → Markdown 原文。"""
-        from .wiki_index import WikiBuilder, WikiStore
+    def _wiki_source_path(self, source_rel: str,
+                          partition: Optional[str] = None) -> str:
+        if os.path.isabs(source_rel):
+            return source_rel
+        kb = self._knowledge_base_for(partition)
+        if os.path.isdir(kb):
+            return os.path.join(kb, source_rel)
+        return os.path.join(os.path.dirname(kb), source_rel)
 
-        t0 = time.monotonic()
-        builder = WikiBuilder(
-            self._rag_wiki_dir, self._markdown_dir,
-            aux_llm_getter=self._wiki_aux_llm_getter,
-            main_llm_getter=self._wiki_main_llm_getter)
+    def _load_wiki_source_chunks_index(
+        self, partition: Optional[str] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """按分区建立 source_path → chunks 索引，避免逐文件表扫描。"""
+        key = self._partition_key(partition)
+        cached = self._wiki_source_chunks_index.get(key)
+        if cached is not None:
+            return cached
+        sources: List[str] = []
+        md_dir = self._markdown_dir_for(partition)
         try:
+            for md_path in sorted(Path(md_dir).glob("*.md")):
+                meta = _read_md_meta(str(md_path))
+                rel = _safe_text_value((meta or {}).get("source"))
+                if rel:
+                    sources.append(self._wiki_source_path(rel, partition))
+        except OSError:
+            pass
+        index: Dict[str, List[Dict[str, Any]]] = {}
+        if sources:
+            try:
+                index = (self._get_store(partition) if partition
+                         else self._get_store()).get_chunks_by_sources(
+                    sources, limit=4000) or {}
+            except Exception as e:
+                logger.debug("RAG: wiki 来源切片批量索引失败: %s", e)
+        self._wiki_source_chunks_index[key] = index
+        return index
+
+    def _wiki_doc_name(self, md_rel: str,
+                       partition: Optional[str] = None) -> str:
+        md_path = os.path.join(self._markdown_dir_for(partition), md_rel)
+        meta = _read_md_meta(md_path) or {}
+        return (_safe_text_value(meta.get("doc_name"))
+                or _safe_text_value(meta.get("source"))
+                or str(Path(md_rel).stem))
+
+    def _wiki_outline_input(self, md_rel: str,
+                            partition: Optional[str] = None) -> str:
+        """两阶段第一阶段输入：目录结构 + 章节摘要 + 全书摘要。"""
+        doc_name = self._wiki_doc_name(md_rel, partition)
+        if not doc_name:
+            return ""
+        try:
+            outline = self.get_document_outline(doc_name, partition) or {}
+        except Exception as e:
+            logger.debug("RAG: wiki 目录读取失败 %s: %s", doc_name, e)
+            outline = {}
+        try:
+            chapters = self.get_chapter_summaries(doc_name, partition) or []
+        except Exception as e:
+            logger.debug("RAG: wiki 章节摘要读取失败 %s: %s", doc_name, e)
+            chapters = []
+        try:
+            book_summary = self.get_book_summary(doc_name, partition) or ""
+        except Exception as e:
+            logger.debug("RAG: wiki 全书摘要读取失败 %s: %s", doc_name, e)
+            book_summary = ""
+        digest = _safe_text_value(outline.get("digest")).strip()
+        chapter_text = ""
+        for chapter in chapters:
+            if not isinstance(chapter, dict):
+                continue
+            title = _safe_text_value(chapter.get("title")).strip()
+            summary = _safe_text_value(chapter.get("summary")).strip()
+            if summary:
+                chapter_text += f"- {title or '章节'}: {summary}\n"
+        if not digest and not chapter_text and not book_summary:
+            return ""
+        parts = [f"# 文档: {doc_name}", "", "## 目录结构", digest or "_(无)_", ""]
+        parts += ["## 章节摘要", chapter_text.strip() or "_(无)_", ""]
+        parts += ["## 全书摘要", book_summary.strip() or "_(无)_", ""]
+        parts += ["只依据以上摘要提炼当前已知事实；不确定处不要补写。"]
+        return "\n".join(parts)
+
+    def _wiki_full_text_input(self, md_rel: str,
+                              partition: Optional[str] = None) -> str:
+        """两阶段第二阶段输入：原始文档全部文本切片（按序）。"""
+        md_path = os.path.join(self._markdown_dir_for(partition), md_rel)
+        meta = _read_md_meta(md_path) or {}
+        source_rel = _safe_text_value(meta.get("source"))
+        if not source_rel:
+            return ""
+        source_path = self._wiki_source_path(source_rel, partition)
+        chunks = (self._load_wiki_source_chunks_index(partition).get(source_path)
+                  or [])[:2000]
+        if not chunks:
+            return ""
+        return "\n\n".join(
+            f"[第 {int(c.get('chunk_index') or 0) + 1} 片]\n"
+            f"{_safe_text_value(c.get('text'))}"
+            for c in chunks)
+
+    def _wiki_refine_worker(self, partition: str = "") -> None:
+        """后台第二阶段：用全切片细化 draft 词条，不阻塞用户检索。"""
+        from .wiki_index import WikiBuilder
+
+        should_continue = False
+        key = self._partition_key(partition)
+        try:
+            if self._wiki_refine_delay_seconds > 0:
+                time.sleep(self._wiki_refine_delay_seconds)
+            from .wiki_priority import mark_refined, prioritized_rels
+
+            wiki_root = self._wiki_root_for(partition)
+            priority_rels = prioritized_rels(wiki_root, limit=200)
+            builder = WikiBuilder(
+                wiki_root, self._markdown_dir_for(partition), phase="refine",
+                two_stage=True, priority_rels=priority_rels,
+                refine_limit=self._wiki_refine_batch,
+                outline_getter=(lambda rel: self._wiki_outline_input(rel, partition))
+                if partition else self._wiki_outline_input,
+                full_text_getter=(lambda rel: self._wiki_full_text_input(rel, partition))
+                if partition else self._wiki_full_text_input,
+                source_chunk_resolver=(
+                    lambda rel: self._resolve_wiki_source_chunks(rel, partition))
+                if partition else self._resolve_wiki_source_chunks,
+                dream_enabled=self._wiki_dream_enabled,
+                dream_interval_hours=self._wiki_dream_interval_hours,
+                dream_sample_size=self._wiki_dream_sample_size,
+                dream_max_patches=self._wiki_dream_max_patches,
+                aux_llm_getter=self._wiki_aux_llm_getter,
+                main_llm_getter=self._wiki_main_llm_getter)
             stats = builder.ensure_built()
+            if stats.get("refined_rels"):
+                mark_refined(wiki_root, stats["refined_rels"])
+            logger.info(
+                "RAG Wiki 后台细化完成: partition=%s refined=%d built=%d "
+                "index_rebuilt=%s priority=%d pending=%s",
+                partition or "default", stats.get("refined", 0),
+                stats.get("built", 0), stats.get("index_rebuilt"),
+                len(priority_rels), stats.get("refine_pending"))
+            should_continue = (bool(stats.get("refine_pending"))
+                               and bool(stats.get("refined", 0)))
+        except Exception as e:
+            logger.warning("RAG Wiki 后台细化失败 %s: %s", partition, e)
+        finally:
+            with self._wiki_refine_lock:
+                self._wiki_refine_threads.pop(key, None)
+            if should_continue:
+                self._schedule_wiki_refine(partition)
+
+    def _schedule_wiki_refine(self, partition: str = "") -> None:
+        key = self._partition_key(partition)
+        with self._wiki_refine_lock:
+            thread = self._wiki_refine_threads.get(key)
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._wiki_refine_worker,
+                args=(partition,) if partition else (), daemon=True,
+                name=f"wiki-refine-{key or 'default'}")
+            self._wiki_refine_threads[key] = thread
+            thread.start()
+
+    def _resolve_wiki_source_chunks(
+        self, md_rel: str, partition: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Markdown 缓存相对名 → 原始文档切片引用（wiki 切片级溯源）。"""
+        md_path = os.path.join(self._markdown_dir_for(partition), md_rel)
+        meta = _read_md_meta(md_path)
+        source_rel = _safe_text_value((meta or {}).get("source"))
+        if not source_rel:
+            return []
+        source_path = self._wiki_source_path(source_rel, partition)
+        rows = (self._load_wiki_source_chunks_index(partition).get(source_path)
+                or [])[:200]
+        return [
+            {
+                "source": _safe_text_value(r.get("source")) or source_path,
+                "chunk_index": int(r.get("chunk_index") or 0),
+                "doc_name": os.path.basename(
+                    _safe_text_value(r.get("source")) or source_path),
+            }
+            for r in rows
+        ]
+
+    def refresh_wiki(self, force: bool = False,
+                     partition: Optional[str] = None) -> Dict[str, Any]:
+        """公开的低频刷新入口：供闲时调度器/dreaming 推进 wiki 构建。
+
+        多分区且未指定 partition 时刷新全部启用分区，返回带 ``partitions``
+        明细的汇总统计；单库保持原返回结构。
+        """
+        scopes = ([partition] if partition else
+                  [p["name"] for p in self._enabled_partitions()])
+        if not scopes:
+            scopes = [""]
+        if len(scopes) == 1:
+            return self._refresh_wiki_one(scopes[0], force=force)
+        aggregate: Dict[str, Any] = {"partitions": {}, "built": 0,
+                                     "skipped": 0, "refine_pending": False}
+        for name in scopes:
+            stats = self._refresh_wiki_one(name, force=force)
+            aggregate["partitions"][name] = stats
+            for k in ("built", "skipped", "drafts", "refined"):
+                aggregate[k] = int(aggregate.get(k, 0)) + int(stats.get(k, 0))
+            aggregate["refine_pending"] = (bool(aggregate["refine_pending"])
+                                           or bool(stats.get("refine_pending")))
+        return aggregate
+
+    def _refresh_wiki_one(self, partition: str = "",
+                          force: bool = False) -> Dict[str, Any]:
+        key = self._partition_key(partition)
+        now = time.monotonic()
+        if (not force
+                and now - float(self._wiki_last_refresh.get(key, 0.0)) < 300):
+            return {}
+        self._wiki_last_refresh[key] = now
+        if partition:
+            return (self._ensure_wiki_built(force=True, partition=partition)
+                    if force else self._ensure_wiki_built(partition=partition))
+        return self._ensure_wiki_built(force=True) if force else self._ensure_wiki_built()
+
+    def _ensure_wiki_built(self, force: bool = False,
+                           partition: Optional[str] = None) -> Dict[str, Any]:
+        """确保指定分区的 wiki 词条/质检/FTS5 索引为最新。"""
+        from .wiki_index import WikiBuilder
+
+        root = self._wiki_root_for(partition)
+        md_dir = self._markdown_dir_for(partition)
+        builder = WikiBuilder(
+            root, md_dir,
+            two_stage=self._wiki_two_stage,
+            outline_getter=(lambda rel: self._wiki_outline_input(rel, partition))
+            if partition else self._wiki_outline_input,
+            full_text_getter=(lambda rel: self._wiki_full_text_input(rel, partition))
+            if partition else self._wiki_full_text_input,
+            dream_enabled=self._wiki_dream_enabled,
+            dream_interval_hours=self._wiki_dream_interval_hours,
+            dream_sample_size=self._wiki_dream_sample_size,
+            dream_max_patches=self._wiki_dream_max_patches,
+            aux_llm_getter=self._wiki_aux_llm_getter,
+            main_llm_getter=self._wiki_main_llm_getter,
+            source_chunk_resolver=(
+                lambda rel: self._resolve_wiki_source_chunks(rel, partition))
+            if partition else self._resolve_wiki_source_chunks)
+        try:
+            stats = builder.ensure_built(force=force)
         except Exception as e:
             logger.warning("RAG Wiki 构建失败，尝试读取已有索引: %s", e)
             stats = {"client": "failed"}
+        if stats.get("refine_pending"):
+            if partition:
+                self._schedule_wiki_refine(partition)
+            else:
+                self._schedule_wiki_refine()
         logger.info(
-            "🔍 Wiki 模式检索: query=%r top_k=%d 构建=%d/跳过=%d 模型=%s",
-            query[:80], top_k, stats.get("built", 0),
-            stats.get("skipped", 0), stats.get("client", "unknown"))
+            "🔍 Wiki 构建/校验: 构建=%d 跳过=%d 模型=%s",
+            stats.get("built", 0), stats.get("skipped", 0),
+            stats.get("client", "unknown"))
         organized = stats.get("organized") or {}
         findings = organized.get("findings") or {}
         hard_findings = {k: v for k, v in findings.items()
@@ -3193,12 +3505,227 @@ class RAGEngine:
             logger.warning("  ├─ Wiki 质检发现待处理项: %s", hard_findings)
         elif stats.get("lint_summary"):
             logger.info("  ├─ Wiki 质检通过（仅记录摘要）")
-        results = WikiStore(self._rag_wiki_dir).search(
+        return stats
+
+    def _wiki_partition_names(self, partition: Optional[str] = None) -> List[str]:
+        if partition:
+            if self._partition_spec(partition) is None and partition not in ("",):
+                # 单库默认分区名也允许透传；未知分区不应静默变默认库。
+                default = self._enabled_partitions()
+                if not any(str(p.get("name")) == partition for p in default):
+                    raise ValueError(f"分区不存在或未启用: {partition}")
+            return [partition]
+        parts = self._enabled_partitions()
+        return [str(p.get("name") or "") for p in parts] or [""]
+
+    def _wiki_search_one(
+        self, query: str, top_k: int, source: Optional[str],
+        partition: str,
+    ) -> List[Dict[str, Any]]:
+        from .wiki_index import WikiStore
+
+        stats = self.refresh_wiki(partition=partition)
+        results = WikiStore(self._wiki_root_for(partition)).search(
             query, top_k=top_k, source=source)
-        logger.info(
-            "  └─ Wiki 检索完成: %d 条 (%.3fs)",
-            len(results), time.monotonic() - t0)
+        for item in results:
+            item["partition"] = partition
+        if results:
+            hot_rels = self._record_wiki_hotspots(
+                query, results, [], partition)
+            if hot_rels:
+                self._schedule_wiki_refine(partition)
         return results
+
+    def _wiki_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        source: Optional[str] = None,
+        partition: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Knowledge Wiki 模式：按分区构建/检索并跨库融合。"""
+        from .multi_search import fuse_partition_results
+
+        names = self._wiki_partition_names(partition)
+        t0 = time.monotonic()
+        if len(names) == 1:
+            return self._wiki_search_one(query, top_k, source, names[0])
+        per: Dict[str, List[Dict[str, Any]]] = {}
+        for name in names:
+            try:
+                results = self._wiki_search_one(query, top_k, source, name)
+            except Exception as e:
+                logger.warning("RAG Wiki 分区 %r 检索失败: %s", name, e)
+                results = []
+            for r in results:
+                r["_partition"] = name
+            per[name] = results
+        fused = fuse_partition_results(per, {}, top_k=top_k)
+        logger.info("  └─ Wiki 多分区检索完成: %d 条 (%.3fs)",
+                    len(fused), time.monotonic() - t0)
+        return fused
+
+    def _wiki_dual_search_one(
+        self,
+        query: str,
+        top_k: int = 5,
+        source: Optional[str] = None,
+        partition: str = "",
+    ) -> Dict[str, Any]:
+        from .wiki_index import WikiStore
+
+        t0 = time.monotonic()
+        stats = self.refresh_wiki(partition=partition)
+        wiki_limit = max(3, min(int(top_k or 5), 20))
+        wiki_results = WikiStore(self._wiki_root_for(partition)).search(
+            query, top_k=wiki_limit, source=source)
+
+        where = None
+        if source:
+            where = f"source LIKE '%{_escape_like(source)}%' ESCAPE '\\'"
+        store = (self._get_store(partition) if partition else self._get_store())
+        try:
+            chunk_results = store.search_fts(
+                query, top_k=3, where=where) or []
+        except Exception as e:
+            logger.warning("RAG Wiki 双轨检索: 原切片 BM25 失败: %s", e)
+            chunk_results = []
+
+        # wiki 命中词条的来源切片 → 用权威切片库回填原文，供气泡与核心句使用。
+        refs: List[Dict[str, Any]] = []
+        seen_refs = set()
+        for wiki in wiki_results[:3]:
+            for ref in wiki.get("source_chunks") or []:
+                if not isinstance(ref, dict):
+                    continue
+                try:
+                    idx = int(ref.get("chunk_index"))
+                except (TypeError, ValueError):
+                    continue
+                src = _safe_text_value(ref.get("source"))
+                key = (src, idx)
+                if not src or key in seen_refs:
+                    continue
+                if source and source.strip() not in src \
+                        and source.strip() not in os.path.basename(src):
+                    continue
+                seen_refs.add(key)
+                refs.append({"source": src, "chunk_index": idx})
+                if len(refs) >= 12:
+                    break
+            if len(refs) >= 12:
+                break
+        by_source: Dict[str, List[int]] = {}
+        for ref in refs:
+            by_source.setdefault(ref["source"], []).append(ref["chunk_index"])
+        source_chunks: List[Dict[str, Any]] = []
+        try:
+            for src, indices in by_source.items():
+                rows = store.get_chunks_by_source_indices(src, indices) or {}
+                for idx in sorted(indices):
+                    row = rows.get(idx)
+                    if not row:
+                        continue
+                    source_chunks.append({
+                        "source": src, "chunk_index": idx,
+                        "doc_name": os.path.basename(src),
+                        "text": _safe_text_value(row.get("text")),
+                        "score": 0.0, "origin": "wiki_source",
+                        "partition": partition,
+                    })
+        except Exception as e:
+            logger.warning("RAG Wiki 双轨检索: 来源切片回填失败: %s", e)
+
+        core_items: List[Dict[str, Any]] = []
+        core_seen = set()
+        for item in list(chunk_results[1:3]) + source_chunks:
+            src = _safe_text_value(item.get("source"))
+            try:
+                idx = int(item.get("chunk_index"))
+            except (TypeError, ValueError):
+                continue
+            key = (src, idx)
+            if not src or key in core_seen:
+                continue
+            core_seen.add(key)
+            core_items.append(item)
+        hot_rels = self._record_wiki_hotspots(
+            query, wiki_results, chunk_results, partition)
+        if hot_rels:
+            self._schedule_wiki_refine(partition)
+        logger.info(
+            "  └─ Wiki 双轨检索[%s]: wiki=%d 切片=%d 来源切片=%d 核心句=%d "
+            "热点=%d (%.3fs)",
+            partition or "default", len(wiki_results), len(chunk_results),
+            len(source_chunks), len(core_items), len(hot_rels),
+            time.monotonic() - t0)
+        return {
+            "wiki": wiki_results, "chunks": chunk_results,
+            "source_chunks": source_chunks, "core_items": core_items,
+            "stats": stats,
+        }
+
+    def wiki_dual_search(
+        self,
+        query: str,
+        top_k: int = 5,
+        source: Optional[str] = None,
+        partition: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Wiki 双轨检索：单库直返；多库逐库检索后融合全部结果类别。"""
+        from .multi_search import fuse_partition_results
+
+        names = self._wiki_partition_names(partition)
+        if len(names) == 1:
+            return self._wiki_dual_search_one(query, top_k, source, names[0])
+
+        per_wiki: Dict[str, List[Dict[str, Any]]] = {}
+        per_chunks: Dict[str, List[Dict[str, Any]]] = {}
+        per_source: Dict[str, List[Dict[str, Any]]] = {}
+        stats: Dict[str, Any] = {"partitions": {}, "refine_pending": False}
+        for name in names:
+            try:
+                bundle = self._wiki_dual_search_one(query, top_k, source, name)
+            except Exception as e:
+                logger.warning("RAG Wiki 双轨检索分区 %r 失败: %s", name, e)
+                bundle = {"wiki": [], "chunks": [], "source_chunks": [],
+                          "core_items": [], "stats": {}}
+            for key, bucket in (("wiki", per_wiki), ("chunks", per_chunks),
+                                ("source_chunks", per_source)):
+                for item in bundle.get(key) or []:
+                    item["_partition"] = name
+                bucket[name] = bundle.get(key) or []
+            stats["partitions"][name] = bundle.get("stats") or {}
+            stats["refine_pending"] = (bool(stats["refine_pending"])
+                                       or bool((bundle.get("stats") or {})
+                                               .get("refine_pending")))
+        wiki = fuse_partition_results(
+            per_wiki, {}, top_k=max(3, min(int(top_k or 5), 20)))
+        chunks = fuse_partition_results(per_chunks, {}, top_k=3)
+        source_chunks = fuse_partition_results(per_source, {}, top_k=12)
+        core_items = list(chunks[1:3]) + source_chunks
+        return {"wiki": wiki, "chunks": chunks,
+                "source_chunks": source_chunks, "core_items": core_items,
+                "stats": stats}
+
+    def _record_wiki_hotspots(
+        self,
+        query: str,
+        wiki_results: List[Dict[str, Any]],
+        chunk_results: List[Dict[str, Any]],
+        partition: str = "",
+    ) -> List[str]:
+        """记录双轨命中来源，供第二阶段 refine / dreaming 优先处理。"""
+        try:
+            from .wiki_priority import record_hits
+
+            result = record_hits(
+                self._wiki_root_for(partition), wiki_results,
+                chunk_results, query=query)
+            return list(result.get("hits") or [])
+        except Exception as e:
+            logger.debug("RAG Wiki 热点记录失败: %s", e)
+            return []
 
     def _base_search(
         self,
@@ -3450,11 +3977,32 @@ class RAGEngine:
             core_top=self._decision_core_top,
             where=where)
 
+    def _multi_partition_reading_search(
+        self, query: str, top_k: int = 5, source: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        from .multi_search import fuse_partition_results
+
+        per: Dict[str, List[Dict[str, Any]]] = {}
+        for p in self._enabled_partitions():
+            name = str(p.get("name") or "")
+            try:
+                results = self._reading_search(
+                    query, top_k=top_k, source=source, partition=name)
+            except Exception as e:
+                logger.warning("RAG 阅读模式分区 %r 检索失败: %s", name, e)
+                results = []
+            for r in results:
+                r["_partition"] = name
+            per[name] = results
+        return fuse_partition_results(per, {}, top_k=top_k)
+
     def _reading_search(self, query: str, top_k: int = 5,
-                        source: Optional[str] = None
+                        source: Optional[str] = None,
+                        partition: Optional[str] = None,
                         ) -> List[Dict[str, Any]]:
         """检索阅读模式：ColBERT BM25 + 中心向量 RRF 粗筛 + MaxSim 精排。"""
-        store = self._get_reading_store()
+        store = (self._get_reading_store(partition=partition) if partition
+                 else self._get_reading_store())
         if store is None:
             return []
         t0 = time.monotonic()
@@ -3664,6 +4212,8 @@ class RAGEngine:
         chapters: Optional[list] = None,
         source: str = "",
         mode: Optional[bool] = None,
+        summary_chapters: Optional[list] = None,
+        partition: Optional[str] = None,
     ) -> str:
         """Build a document's digest (缩略版本) and store it in the metadata table.
 
@@ -3682,7 +4232,13 @@ class RAGEngine:
         # 兜底：纯文本解析结果（如 PDF OCR）通常没有 Markdown 标题，提取不到
         # 任何章节。此时用文档名作为最小缩略版本，避免 rag_outline 返回空目录。
         if not chapters:
-            digest = f"# 目录\n\n{os.path.basename(doc_name)}"
+            # 无标题文档：目录、chapters JSON、摘要输入统一用文件名作为单章，
+            # 避免 digest 有条目而 chapters JSON 为空的长期不一致。
+            fallback_title = os.path.basename(doc_name)
+            chapters = [{"level": 1, "title": fallback_title, "text": markdown}]
+            digest = f"# 目录\n\n{fallback_title}"
+            if summary_chapters is None:
+                summary_chapters = chapters
         # Serialize chapters (title + level) for targeted retrieval.
         # 兼容两种形态：正常路径（build_digest）传 Chapter 对象；电子书快速
         # 路径（ebook_parser）传 [{"level": int, "title": str}] 的 dict 列表。
@@ -3704,7 +4260,8 @@ class RAGEngine:
             # _get_reading_store() 默认在普通模式返回 None，会在这里抛
             # RuntimeError 被逐文件 except 吞掉，digest 永远写不回。副作用仅
             # 是建出空 ColBERT 库/空表（不加载 587MB 模型），可接受。
-            rs = self._get_reading_store(force=True)
+            rs = (self._get_reading_store(force=True, partition=partition)
+                  if partition else self._get_reading_store(force=True))
             if rs is None:
                 raise RuntimeError("检索阅读模式 store 不可用")
             if not source:
@@ -3719,7 +4276,7 @@ class RAGEngine:
                 doc_name=doc_name, digest=digest, chapters=chapters_json,
                 md_path=md_path, source=source)
         else:
-            store = self._get_store()
+            store = self._get_store(partition) if partition else self._get_store()
             # 存完整 doc_name（通常是相对路径）：basename 会让不同目录下的同名
             # 文件在 documents 表里共用 doc_id 互相覆盖。doc_name 列同时承担
             # rag_outline 的展示与按名检索（含 basename/子串匹配），存相对路径
@@ -3739,12 +4296,16 @@ class RAGEngine:
                 from .chapter_summarizer import build_book_summaries_inline
                 build_book_summaries_inline(
                     self._workspace, doc_name, markdown,
-                    md_path=md_path, source=source)
+                    state_dir=(self._rag_dir_for(partition) if partition
+                               else self._rag_dir),
+                    md_path=md_path, source=source,
+                    chapters_override=summary_chapters)
             except Exception as e:
                 logger.warning("入库内联摘要（导入/调用）失败，不影响入库: %s", e)
         return digest
 
-    def get_document_outline(self, doc_name: str) -> Optional[Dict[str, Any]]:
+    def get_document_outline(self, doc_name: str,
+                             partition: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Return a document's stored digest + chapter list by (partial) name.
 
         The full markdown is no longer persisted in the metadata table; use
@@ -3754,9 +4315,10 @@ class RAGEngine:
         documents 表。
         """
         if self._reading_mode:
-            rs = self._get_reading_store()
+            rs = (self._get_reading_store(partition=partition) if partition
+                  else self._get_reading_store())
             return rs.get_doc_meta(doc_name) if rs is not None else None
-        store = self._get_store()
+        store = self._get_store(partition) if partition else self._get_store()
         return store.get_document_digest(doc_name)
 
     def delete_document(self, name: str) -> bool:
@@ -3859,19 +4421,21 @@ class RAGEngine:
             logger.warning("读取文档 markdown 失败: %s", e)
             return None
 
-    def list_documents(self) -> List[str]:
+    def list_documents(self, partition: Optional[str] = None) -> List[str]:
         """Return stored document names that have a digest.
 
         按模式分流：阅读模式读 ColBERT doc_meta，普通模式读 VectorStore
         documents 表——各模式只列出自己同步入库的文档。
         """
         if self._reading_mode:
-            rs = self._get_reading_store()
+            rs = (self._get_reading_store(partition=partition) if partition
+                  else self._get_reading_store())
             return rs.list_doc_names() if rs is not None else []
-        store = self._get_store()
+        store = self._get_store(partition) if partition else self._get_store()
         return store.list_documents()
 
-    def get_book_summary(self, doc_name: str) -> str:
+    def get_book_summary(self, doc_name: str,
+                         partition: Optional[str] = None) -> str:
         """返回某本书的后台逐章摘要进度产出的**全书摘要**（无则空串）。
 
         数据源是 ``{workspace}/rag/chapter_summaries.json``——由
@@ -3883,15 +4447,18 @@ class RAGEngine:
         """
         # 门控先行：两处匹配逻辑都会走完，提前拦截可省一次 JSON 读取。
         if self._reading_mode:
-            rs = self._get_reading_store()
+            rs = (self._get_reading_store(partition=partition) if partition
+                  else self._get_reading_store())
             if rs is None or rs.get_doc_meta(doc_name) is None:
                 return ""
         else:
-            if self._get_store().get_document_digest(doc_name) is None:
+            store = self._get_store(partition) if partition else self._get_store()
+            if store.get_document_digest(doc_name) is None:
                 return ""
         try:
             from .chapter_summarizer import load_summaries_state
-            state = load_summaries_state(self._workspace)
+            state = load_summaries_state(
+                self._workspace, self._rag_dir_for(partition))
             books = state.get("books", {})
             if doc_name in books:
                 return books[doc_name].get("book_summary", "") or ""
@@ -3915,15 +4482,28 @@ class RAGEngine:
             logger.warning("RAG: 读取全书摘要失败: %s", e)
         return ""
 
-    def get_chapter_summaries(self, doc_name: str) -> list:
+    def get_chapter_summaries(self, doc_name: str,
+                              partition: Optional[str] = None) -> list:
         """返回某本书的逐章摘要列表（入库内联/空闲调度器产出，无则空）。
 
         每项 ``{"idx","title","level","summary"}``，按 idx 排序。书名匹配
         与 get_book_summary 一致（精确 → basename → 单向子串）。
         """
+        # 模式门控：与 get_book_summary 保持一致，避免把另一模式下的章节
+        # 摘要串进当前 rag_outline / wiki 输入。
+        if self._reading_mode:
+            rs = (self._get_reading_store(partition=partition) if partition
+                  else self._get_reading_store())
+            if rs is None or rs.get_doc_meta(doc_name) is None:
+                return []
+        else:
+            store = self._get_store(partition) if partition else self._get_store()
+            if store.get_document_digest(doc_name) is None:
+                return []
         try:
             from .chapter_summarizer import load_summaries_state
-            books = load_summaries_state(self._workspace).get("books", {})
+            books = load_summaries_state(
+                self._workspace, self._rag_dir_for(partition)).get("books", {})
             book = books.get(doc_name)
             if book is None:
                 target = (doc_name or "").strip().lower()
@@ -4369,7 +4949,8 @@ class RAGEngine:
 
     @staticmethod
     def delete_partition_data(workspace: str, name: str,
-                              is_default: bool = False) -> Tuple[bool, str]:
+                              is_default: bool = False,
+                              wiki_root: str = "") -> Tuple[bool, str]:
         """删除知识库分区及其数据文件（UI「删除」按钮入口）。
 
         - 命名分区：整目录删除 ``workspace/rag/partitions/<slug>/``（向量库、
@@ -4386,6 +4967,15 @@ class RAGEngine:
         if is_default:
             try:
                 removed = 0
+                # 默认分区 wiki 位于 wiki 根目录；命名分区在 wiki/<slug>/，
+                # 因此这里只清理根目录下的文件，不能递归删除其它分区。
+                wiki_base = wiki_root or os.path.join(workspace or "", "wiki")
+                if os.path.isdir(wiki_base):
+                    for entry in os.listdir(wiki_base):
+                        p = os.path.join(wiki_base, entry)
+                        if os.path.isfile(p):
+                            os.remove(p)
+                            removed += 1
                 for entry in os.listdir(rag_dir):
                     if entry == "partitions":
                         continue  # 保留其它命名分区的存储
@@ -4400,13 +4990,21 @@ class RAGEngine:
                 return False, f"删除默认分区数据失败: {e}"
         slug = RAGEngine._partition_slug(name or "")
         data_dir = os.path.join(rag_dir, "partitions", slug)
-        if not os.path.isdir(data_dir):
-            return True, f"分区 {name!r} 无数据目录，跳过文件清理"
-        try:
-            shutil.rmtree(data_dir)
-        except OSError as e:
-            return False, f"删除分区数据目录失败: {data_dir}: {e}"
-        return True, f"已删除数据目录 partitions/{slug}"
+        removed = []
+        if os.path.isdir(data_dir):
+            try:
+                shutil.rmtree(data_dir)
+                removed.append(f"partitions/{slug}")
+            except OSError as e:
+                return False, f"删除分区数据目录失败: {data_dir}: {e}"
+        # wiki 按 slug 独立存放；删除分区必须同步清理，避免残留可检索词条。
+        wiki_base = wiki_root or os.path.join(workspace or "", "wiki")
+        wiki_dir = os.path.join(wiki_base, slug)
+        if os.path.isdir(wiki_dir):
+            shutil.rmtree(wiki_dir, ignore_errors=True)
+            removed.append(f"wiki/{slug}")
+        return True, ("已删除分区数据: " + ", ".join(removed)
+                      if removed else f"分区 {name!r} 无数据目录，跳过文件清理")
 
     def _enabled_partitions(self) -> List[Dict[str, Any]]:
         """启用分区列表（default 分区排最前；无 rag_partitions 时为空 = 单库）。"""
@@ -4421,15 +5019,14 @@ class RAGEngine:
         return None
 
     def _partition_slug_of(self, partition: Optional[str]) -> Optional[str]:
-        """分区参数（slug / 名称 / None）→ slug；None/空/默认分区 → None。"""
+        """分区参数（slug / 名称 / None）→ slug；未知分区返回 None。"""
         if not partition:
             return None
-        default_slug = self._default_partition_slug()
         for p in self._partitions:
             slug = self._partition_slug(p["name"])
             if partition in (p["name"], slug):
                 return slug
-        return None if default_slug is None else default_slug
+        return None
 
     def _partition_dirs(self) -> Dict[str, str]:
         """slug → 分区 rag_dir。默认分区沿用 workspace/rag，其余独立子目录。"""
@@ -4467,6 +5064,79 @@ class RAGEngine:
         self._vector_dir = self._default_vector_dir
         self._knowledge_base = self._default_knowledge_base
         self._active_partition = None
+
+    # ---- 分区路径解析（只读，不改活动分区；供 wiki/摘要后台使用） ----
+
+    @contextmanager
+    def partition_scope(self, partition: Optional[str] = None):
+        """临时切换活动分区的上下文；未指定则恢复默认分区。"""
+        previous = (dict(self._active_partition)
+                    if self._active_partition is not None else None)
+        if partition:
+            spec = self._partition_spec(partition)
+            if spec is None:
+                raise ValueError(f"分区不存在或未启用: {partition}")
+            self._set_active_partition(spec)
+        else:
+            self._reset_active_partition()
+        try:
+            yield
+        finally:
+            if previous is None:
+                self._reset_active_partition()
+            else:
+                self._set_active_partition(previous)
+
+    def iter_document_scopes(self) -> List[Tuple[str, str]]:
+        """返回所有启用分区的 ``(name, rag_dir)``；单库返回 ``("", rag_dir)``。"""
+        parts = self._enabled_partitions()
+        if not parts:
+            return [("", self._default_rag_dir)]
+        dirs = self._partition_dirs()
+        out = []
+        for p in parts:
+            slug = self._partition_slug(p["name"])
+            out.append((str(p.get("name") or ""), dirs.get(slug,
+                                                          self._default_rag_dir)))
+        return out
+
+    def _partition_spec(self, partition: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """分区名/slug → 配置；None/默认分区返回 None（沿用默认目录）。"""
+        if not partition:
+            return None
+        default_slug = self._default_partition_slug()
+        for p in self._enabled_partitions():
+            slug = self._partition_slug(p["name"])
+            if partition in (p.get("name"), slug):
+                return None if slug == default_slug else p
+        return None
+
+    @staticmethod
+    def _partition_key(name: Optional[str]) -> str:
+        return name or ""
+
+    def _wiki_root_for(self, partition: Optional[str] = None) -> str:
+        spec = self._partition_spec(partition)
+        if spec is None:
+            return self._rag_wiki_dir
+        slug = self._partition_slug(spec["name"])
+        return os.path.join(self._rag_wiki_dir, slug)
+
+    def _rag_dir_for(self, partition: Optional[str] = None) -> str:
+        spec = self._partition_spec(partition)
+        if spec is None:
+            return self._default_rag_dir
+        slug = self._partition_slug(spec["name"])
+        return self._partition_dirs().get(slug, self._default_rag_dir)
+
+    def _markdown_dir_for(self, partition: Optional[str] = None) -> str:
+        return os.path.join(self._rag_dir_for(partition), "documents")
+
+    def _knowledge_base_for(self, partition: Optional[str] = None) -> str:
+        spec = self._partition_spec(partition)
+        if spec is not None and spec.get("path"):
+            return str(spec["path"])
+        return self._default_knowledge_base
 
 
 def _safe_filename(path: str) -> str:

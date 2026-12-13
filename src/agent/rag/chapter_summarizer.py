@@ -99,13 +99,16 @@ _STATE_VERSION = 1
 # 状态持久化（单写者：调度线程；UI/工具只读）
 # ---------------------------------------------------------------------------
 
-def state_path(workspace: str) -> str:
-    return os.path.join(workspace, "rag", _STATE_FILENAME)
+def state_path(workspace: str, state_dir: Optional[str] = None) -> str:
+    """状态文件路径；多分区传各分区 rag_dir，默认兼容 workspace/rag。"""
+    return os.path.join(state_dir or os.path.join(workspace, "rag"),
+                        _STATE_FILENAME)
 
 
-def load_summaries_state(workspace: str) -> Dict[str, Any]:
+def load_summaries_state(workspace: str,
+                         state_dir: Optional[str] = None) -> Dict[str, Any]:
     """读取进度状态（损坏时备份原文件并返回空状态——摘要可再生，无损）。"""
-    path = state_path(workspace)
+    path = state_path(workspace, state_dir)
     if not os.path.exists(path):
         return {"version": _STATE_VERSION, "books": {}}
     try:
@@ -120,10 +123,11 @@ def load_summaries_state(workspace: str) -> Dict[str, Any]:
         return {"version": _STATE_VERSION, "books": {}}
 
 
-def _save_summaries_state(workspace: str, state: Dict[str, Any]) -> None:
+def _save_summaries_state(workspace: str, state: Dict[str, Any],
+                          state_dir: Optional[str] = None) -> None:
     state["version"] = _STATE_VERSION
     state["updated_at"] = time.time()
-    atomic_write_json(state_path(workspace), state)
+    atomic_write_json(state_path(workspace, state_dir), state)
 
 
 class ChapterSummaryScheduler:
@@ -146,11 +150,14 @@ class ChapterSummaryScheduler:
         get_engine: Callable[[], Any],
         get_shared_aux: Callable[[], Any],
         is_idle: Callable[[], bool],
+        wiki_refresh: Optional[Callable[[], Any]] = None,
     ):
         self._get_config = get_config
         self._get_engine = get_engine
         self._get_shared_aux = get_shared_aux
         self._is_idle = is_idle
+        # 可选 wiki 心跳：wiki 模式下由引擎低频推进 dreaming/refine。
+        self._wiki_refresh = wiki_refresh
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._next_due = 0.0          # monotonic；0 = 立即可跑首次
@@ -183,6 +190,17 @@ class ChapterSummaryScheduler:
                 if not self._is_idle():
                     continue
                 now = time.monotonic()
+                # wiki 心跳与逐章摘要共用 idle 守卫，但不受 _next_due 影响：
+                # refresh_wiki 自身按 5 分钟节流，dreaming 按状态文件限流。
+                if self._wiki_refresh is not None:
+                    try:
+                        cfg = self._get_config()
+                        # 闲时 wiki 推进不被 dreaming 开关一起关掉；
+                        # dreaming 自身仍按 wiki_dream 状态文件独立限流。
+                        if str(getattr(cfg, "rag_mode", "") or "") == "wiki":
+                            self._wiki_refresh()
+                    except Exception as e:
+                        logger.debug("闲时 wiki 刷新失败: %s", e)
                 if now < self._next_due:
                     continue
                 interval = self._process_next()
@@ -199,11 +217,7 @@ class ChapterSummaryScheduler:
     # ------------------------------------------------------------------
 
     def _process_next(self) -> Optional[float]:
-        """找到第一本有未完成章节的书并处理一章。
-
-        返回本次应采用的下次间隔（秒）；无活可干返回 None。
-        只做轻量探测（stat + 状态表）定位目标，仅在真正处理时才读 Markdown。
-        """
+        """逐分区找到第一本有未完成章节的书并处理一章。"""
         engine = self._get_engine()
         if engine is None:
             return None
@@ -211,21 +225,32 @@ class ChapterSummaryScheduler:
         workspace = getattr(cfg, "workspace", "") or ""
         if not workspace:
             return None
-        # 从未同步过的库（无向量目录）绝不触发存储层初始化——避免后台隐式
-        # 加载 embedding 权重。同步过一次后向量目录必然存在。
-        if not os.path.isdir(os.path.join(workspace, "rag", "vectors")):
-            return None
+        scopes = (engine.iter_document_scopes() if hasattr(
+            engine, "iter_document_scopes") else [("", os.path.join(workspace, "rag"))])
+        for partition, state_dir in scopes:
+            # 命名分区目录有 vectors 才说明已同步；默认分区保持旧检查。
+            if partition and not os.path.isdir(os.path.join(state_dir, "vectors")):
+                continue
+            if not partition and not os.path.isdir(
+                    os.path.join(workspace, "rag", "vectors")):
+                continue
+            interval = self._process_partition(
+                engine, cfg, workspace, state_dir, partition)
+            if interval is not None:
+                return interval
+        return None
 
-        docs = sorted(engine.list_documents() or [])
+    def _process_partition(self, engine, cfg, workspace: str,
+                           state_dir: str, partition: str) -> Optional[float]:
+        docs = sorted(engine.list_documents(partition=partition) or [])
         if not docs:
             return None
-
         with self._state_lock:
-            state = load_summaries_state(workspace)
+            state = load_summaries_state(workspace, state_dir)
             books: Dict[str, Any] = state.setdefault("books", {})
 
             for doc_name in docs:
-                info = engine.get_document_outline(doc_name)
+                info = engine.get_document_outline(doc_name, partition)
                 if not info:
                     continue
                 md_path = info.get("md_path") or ""
@@ -233,38 +258,31 @@ class ChapterSummaryScheduler:
                     continue
 
                 def _run_book() -> Optional[float]:
-                    # 空章节跳过只写状态、不产生摘要，interval 可能为 None；
-                    # 必须按「章节记录数是否变化」补一次落盘，否则下次 tick
-                    # 又从同一空章节开始，永远推进不了。
                     before = len((books.get(doc_name) or {}).get("chapters", []))
                     interval = self._process_book(
-                        engine, cfg, doc_name, md_path, info, books)
+                        engine, cfg, doc_name, md_path, info, books, partition)
                     after = len((books.get(doc_name) or {}).get("chapters", []))
                     if interval is not None or after != before:
-                        _save_summaries_state(workspace, state)
+                        _save_summaries_state(workspace, state, state_dir)
                     return interval
 
                 book = books.get(doc_name)
                 total = _chapter_count_from_toc(info.get("chapters"))
                 if book is None or total <= 0:
-                    # 新书：需要读 Markdown 提取章节（同时完成目录核对/修复）。
                     interval = _run_book()
                     if interval is not None:
                         return interval
                     continue
-                # 已有进度：mtime/大小变化 → 原书更新，重置该书（摘要全部重做）。
-                # 指纹用 list（与 JSON 往返后的存储类型一致，tuple 会永不匹配）。
                 try:
                     st = os.stat(md_path)
                     fingerprint = [int(st.st_mtime_ns), st.st_size]
-                    # 兼容旧状态文件里的秒级指纹：否则升级后所有书都会被误判
-                    # 为「内容已更新」，触发一次全量章节摘要重做。
                     legacy_fingerprint = [int(st.st_mtime), st.st_size]
                 except OSError:
                     continue
                 if book.get("md_fingerprint") not in (
                         None, fingerprint, legacy_fingerprint):
-                    logger.info("逐章摘要: 检测到《%s》内容已更新，重置该书进度", doc_name)
+                    logger.info("逐章摘要[%s]: 《%s》内容已更新，重置进度",
+                                partition or "default", doc_name)
                     books.pop(doc_name, None)
                     interval = _run_book()
                     if interval is not None:
@@ -276,12 +294,10 @@ class ChapterSummaryScheduler:
                     if interval is not None:
                         return interval
                     continue
-                # 章节全部完成 → 收尾全书摘要（一次）。
                 if not book.get("book_summary"):
                     use_core = bool(getattr(
                         cfg, "rag_summary_use_core_sentences", True))
                     if use_core:
-                        # 核心句模式无需辅助模型，不 acquire。
                         aux, mode = None, "core"
                         summary = self._generate_book_summary(
                             aux, json.loads(info.get("chapters") or "[]"),
@@ -298,9 +314,9 @@ class ChapterSummaryScheduler:
                         return _FAILURE_COOLDOWN
                     book["book_summary"] = summary
                     book["book_summary_at"] = time.time()
-                    logger.info("逐章摘要: 《%s》全书摘要已生成 (%d 字)",
-                                doc_name, len(summary))
-                    _save_summaries_state(workspace, state)
+                    logger.info("逐章摘要[%s]: 《%s》全书摘要已生成 (%d 字)",
+                                partition or "default", doc_name, len(summary))
+                    _save_summaries_state(workspace, state, state_dir)
                     return _interval_for(mode)
             return None
 
@@ -364,6 +380,7 @@ class ChapterSummaryScheduler:
                     digest=info.get("digest") or "",
                     chapters=toc_actual,
                     source=info.get("source") or "",
+                    partition=partition,
                 )
                 book["toc_fixed"] = True
                 # 目录结构变化（章节增删 / 顺序调整）会让「按 idx 记录」的逐章
@@ -377,6 +394,14 @@ class ChapterSummaryScheduler:
                     book["chapters"] = []
                     book["book_summary"] = ""
                     book["book_summary_at"] = 0
+                elif book.get("chapters"):
+                    # 仅标题/层级变化：摘要仍可按 idx 对齐，同步新元数据即可，
+                    # 不要清空已完成的摘要（此前会把全书摘要一并作废）。
+                    for idx, rec in enumerate(book["chapters"]):
+                        if idx >= len(toc_actual):
+                            break
+                        rec["title"] = toc_actual[idx].get("title")
+                        rec["level"] = toc_actual[idx].get("level")
                 logger.info(
                     "逐章摘要: 《%s》目录结构与原书不符，已按实际标题修正 "
                     "(表内 %d 章 → 实际 %d 章)",
@@ -507,15 +532,21 @@ class ChapterSummaryScheduler:
             s = s.strip()
             if not s:
                 continue
-            if total + len(s) > max_chars and picked:
-                break
+            if len(s) > max_chars:
+                s = s[:max(1, max_chars - 1)].rstrip() + "…"
+            sep = 1 if picked else 0
+            if total + sep + len(s) > max_chars:
+                if picked:
+                    break
+                s = s[:max(1, max_chars - sep)].rstrip() + "…"
             picked.append(s)
-            total += len(s)
+            total += sep + len(s)
             if total >= max_chars:
                 break
         if not picked:
             return raw[:max_chars].rstrip() + ("…" if len(raw) > max_chars else "")
-        return "".join(picked).rstrip()
+        # 句子之间保留分隔，避免「…推论。- 第2章：…」式粘连。
+        return "\n".join(picked).rstrip()
 
     # ------------------------------------------------------------------
     # 辅助引擎上下文窗口探测
@@ -720,6 +751,46 @@ class ChapterSummaryScheduler:
             summary = summary[:_CHAPTER_SUMMARY_MAX].rstrip() + "…"
         return summary
 
+    @staticmethod
+    def _book_summary_from_chapters(
+        chapter_summaries: List[Dict[str, Any]],
+        max_chars: int = 300,
+    ) -> str:
+        """覆盖式全书摘要：先列全目录，再轮询各章摘一句，避免只覆盖前几章。"""
+        records = [r for r in (chapter_summaries or [])
+                   if isinstance(r, dict) and (r.get("title") or r.get("summary"))]
+        if not records:
+            return ""
+        cap = max(60, int(max_chars or 300))
+        titles = [str(r.get("title") or f"第{i + 1}章")
+                  for i, r in enumerate(records)]
+        title_budget = max(20, cap // 2)
+        title_line = "目录：" + "；".join(titles)
+        if len(title_line) > title_budget:
+            title_line = title_line[:title_budget - 1].rstrip() + "…"
+        out = [title_line]
+        remaining = cap - len(title_line) - 1
+        if remaining < 12:
+            return "\n".join(out)
+        per_chapter = max(10, min(40, remaining // max(1, len(records))))
+        for _round in range(2):
+            for record in records:
+                title = str(record.get("title") or "章节").strip()
+                summary = str(record.get("summary") or "").strip()
+                if not summary or record.get("skipped") == "empty":
+                    continue
+                snippet = ChapterSummaryScheduler._core_summary(
+                    summary, per_chapter, top_n=2).replace("\n", " ")
+                if not snippet:
+                    continue
+                line = f"{title}：{snippet}"
+                used = sum(len(x) + 1 for x in out)
+                if used + len(line) > cap:
+                    continue
+                if line not in out:
+                    out.append(line)
+        return "\n".join(out)[:cap].rstrip()
+
     def _generate_book_summary(
         self,
         aux: Any,
@@ -728,19 +799,18 @@ class ChapterSummaryScheduler:
     ) -> str:
         """全书摘要：目录结构 + 各章摘要 → 100-300 字。"""
         by_idx = {c.get("idx"): c for c in chapter_summaries}
-        parts: List[str] = []
+        records: List[Dict[str, Any]] = []
         for i, entry in enumerate(toc):
-            s = by_idx.get(i, {}).get("summary", "")
-            title = entry.get("title", f"章节{i + 1}")
-            if s:
-                parts.append(f"- {title}：{s}")
-            else:
-                parts.append(f"- {title}")
+            rec = dict(by_idx.get(i) or {})
+            rec.setdefault("idx", i)
+            rec.setdefault("title", entry.get("title", f"章节{i + 1}"))
+            records.append(rec)
+        parts = [f"- {r.get('title')}：{r.get('summary', '')}" for r in records]
         doc = "\n".join(parts)
-        # 默认策略：本地核心句压缩全书摘要（不调用辅助模型）。
+        # 默认策略：覆盖式全书摘要，保证所有章节至少出现在目录概览中。
         cfg = self._get_config()
         if bool(getattr(cfg, "rag_summary_use_core_sentences", True)):
-            return self._core_summary(doc, 300, top_n=20)
+            return self._book_summary_from_chapters(records, 300)
         # 辅助模型备用路径：同样尊重上下文窗口，避免小窗口辅助引擎溢出。
         budget_tokens = max(256, self._aux_context_tokens(aux)
                             - _SUMMARY_OUT_TOKENS - _SUMMARY_SYS_TOKENS)
@@ -789,17 +859,11 @@ def _toc_differs(stored: List[Dict[str, Any]],
 
 def _toc_structurally_changed(stored: List[Dict[str, Any]],
                              actual: List[Dict[str, Any]]) -> bool:
-    """目录「数量或层级顺序」是否变化（决定逐章摘要 idx 是否错位）。
+    """目录「章节数量」是否变化（决定逐章摘要 idx 是否错位）。
 
-    仅标题改名（数量与层级顺序不变）不影响按位置(idx)记录摘要的对齐，不算；
-    章节增删或层级顺序调整会让 idx→章节 映射错位，必须作废旧摘要重做。
+    标题改名和层级微调不改变 idx→章节 的对齐；仅章节增删才必须作废重做。
     """
-    if len(stored) != len(actual):
-        return True
-    for s, a in zip(stored, actual):
-        if (s.get("level") or 0) != (a.get("level") or 0):
-            return True
-    return False
+    return len(stored) != len(actual)
 
 
 def _strip_wrappers(text: str) -> str:
@@ -826,6 +890,8 @@ def build_book_summaries_inline(
     md_path: str = "",
     source: str = "",
     force: bool = False,
+    chapters_override: Optional[List[Any]] = None,
+    state_dir: Optional[str] = None,
 ) -> bool:
     """同步为单本书生成章节目录结构+逐章摘要+全书摘要（纯本地核心句）。
 
@@ -840,12 +906,23 @@ def build_book_summaries_inline(
         return False
     try:
         from .document_outline import extract_chapters
-        chapters = extract_chapters(raw)
+
+        def _as_chapter(value: Any):
+            if isinstance(value, dict):
+                class _Chapter:
+                    title = str(value.get("title") or "")
+                    level = int(value.get("level") or 1)
+                    text = str(value.get("text") or value.get("body") or "")
+                return _Chapter()
+            return value
+
+        chapters = ([_as_chapter(c) for c in chapters_override]
+                    if chapters_override else extract_chapters(raw))
         if not chapters:
             return False
 
         with _STATE_LOCK:
-            state = load_summaries_state(workspace)
+            state = load_summaries_state(workspace, state_dir)
             books = state.setdefault("books", {})
             book = books.get(doc_name, {})
             try:
@@ -868,21 +945,24 @@ def build_book_summaries_inline(
             book["toc_fixed"] = True   # 内联已用原文实际目录，无需对账修复
             records: list = []
             for idx, ch in enumerate(chapters):
-                summary = ChapterSummaryScheduler._core_summary(
-                    ch.text or "", _CHAPTER_SUMMARY_MAX)
-                records.append({
+                body = getattr(ch, "text", "") or ""
+                summary = (ChapterSummaryScheduler._core_summary(
+                    body, _CHAPTER_SUMMARY_MAX) if body.strip() else "")
+                record = {
                     "idx": idx, "title": ch.title, "level": ch.level,
                     "summary": summary, "done_at": time.time(),
-                })
+                }
+                if not body.strip():
+                    record["skipped"] = "empty"
+                records.append(record)
             book["chapters"] = records
 
-            # 全书摘要：目录 + 各章摘要 → 核心句压缩（复用调度器同款逻辑）
-            parts = [f"- {r['title']}：{r['summary']}" for r in records]
-            book["book_summary"] = ChapterSummaryScheduler._core_summary(
-                "\n".join(parts), 300, top_n=20)
+            # 全书摘要：覆盖式概览，所有章节至少进入目录行。
+            book["book_summary"] = (
+                ChapterSummaryScheduler._book_summary_from_chapters(records, 300))
             book["book_summary_at"] = time.time()
             books[doc_name] = book
-            _save_summaries_state(workspace, state)
+            _save_summaries_state(workspace, state, state_dir)
         logger.info("入库内联摘要: 《%s》%d 章 + 全书摘要已生成（核心句，无 aux）",
                     doc_name, len(chapters))
         return True

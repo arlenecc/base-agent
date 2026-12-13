@@ -111,6 +111,16 @@ def clean_text(text: str) -> str:
         return ""
     logger.debug("      清洗文本: 原始 %d 字符", len(text))
 
+    # 0. 代码栅栏整块 stash：后续「压平空格/剥短行/合并硬回车」都不能改它。
+    #    闭合围栏被误判为「短垃圾行」删除是此前代码块残缺的根因。
+    code_stash: List[str] = []
+
+    def _stash_fence(m: "re.Match") -> str:
+        code_stash.append(m.group(0))
+        return f"⟦CLEANFENCE{len(code_stash) - 1}⟧"
+
+    text = _FENCE_BLOCK_RE.sub(_stash_fence, text)
+
     # 1. Remove entire script/style blocks (including their content)
     text = re.sub(r'<script[^>]*>[\s\S]*?</script>', ' ', text, flags=re.IGNORECASE)
     text = re.sub(r'<style[^>]*>[\s\S]*?</style>', ' ', text, flags=re.IGNORECASE)
@@ -180,7 +190,11 @@ def clean_text(text: str) -> str:
     # 12. Collapse 3+ consecutive newlines into 2
     text = re.sub(r'\n{3,}', '\n\n', text)
 
-    # 13. Strip leading/trailing whitespace
+    # 13. Restore verbatim fenced code blocks before trimming.
+    for i, block in enumerate(code_stash):
+        text = text.replace(f"⟦CLEANFENCE{i}⟧", block)
+
+    # 14. Strip leading/trailing whitespace
     text = text.strip()
 
     logger.debug("      清洗文本完成: %d 字符", len(text))
@@ -462,6 +476,10 @@ def compress_markdown_density(text: str) -> str:
     for m in _FENCE_BLOCK_RE.finditer(text):
         out.append(_compress_density_segment(text[pos:m.start()]))
         out.append(m.group(0))
+        # 闭合围栏后若原文有换行，明确保留一个换行：后续段清洗会吞掉
+        # 段首空行，否则会粘成 ```正文，破坏 Markdown 代码块边界。
+        if m.end() < len(text) and text[m.end()] in "\r\n":
+            out.append("\n")
         pos = m.end()
     out.append(_compress_density_segment(text[pos:]))
     return "".join(out)
@@ -498,6 +516,8 @@ def clean_docling_markdown(text: str) -> str:
     for m in _FENCE_BLOCK_RE.finditer(text):
         out.append(_clean_md_segment(text[pos:m.start()]))
         out.append(m.group(0))          # 栅栏整块原样保留
+        if m.end() < len(text) and text[m.end()] in "\r\n":
+            out.append("\n")
         pos = m.end()
     out.append(_clean_md_segment(text[pos:]))
     # 段内已完成密度压缩（空行/空格收敛），**不再做全局 \n{3,} 折叠**——

@@ -11,11 +11,12 @@ import re
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
+from ..atomic_io import atomic_write_text
 from .wiki_index import (  # noqa: F401 - 同层复用解析原语
     alias_list, extract_wikilinks, parse_frontmatter, render_frontmatter,
 )
 
-META_FILES = {"_index.md", "SKILL.md", "_schema.md"}
+META_FILES = {"_index.md", "SKILL.md", "_schema.md", "escalations.md"}
 ROOT_FILES = {"_index", "_schema", "SKILL", "escalations",
               "escalations-lower-priority"}
 STUB = re.compile(r"\s*MOVED TO \[\[([^\]]+)\]\]\s*\Z")
@@ -37,7 +38,7 @@ FINDING_KEYS = (
 
 def _load_files(root: Path) -> Dict[str, str]:
     out: Dict[str, str] = {}
-    for path in sorted(root.rglob("*.md")):
+    for path in sorted(root.glob("*.md")):
         if not path.is_file():
             continue
         try:
@@ -58,7 +59,7 @@ def _save_files(root: Path, files: Dict[str, str], changed: Iterable[str]) -> No
                     path.unlink()
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(files[rel], encoding="utf-8")
+            atomic_write_text(str(path), files[rel])
         except OSError:
             continue
 
@@ -84,8 +85,9 @@ def wiki_lint(files: Dict[str, str], large_bytes: int = 20_000) -> Dict[str, lis
 
     code_span = re.compile(r"`[^`\n]*`")
     index_text = files.get("_index.md", "")
+    # 与参考实现一致：_index.md 里的 [[entities/foo]] 也按 stem 归一。
     index_targets = {
-        t.strip() for t in extract_wikilinks(index_text)
+        _stem(t.strip()) for t in extract_wikilinks(index_text)
         if t and t.strip()
     }
     index_paths = set()
@@ -372,6 +374,65 @@ def build_index(files: Dict[str, str]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+_SCHEMA_TEXT = """# Wiki Schema
+
+This file is seeded once and must not be edited. All entries follow it.
+
+- File name: `<lowercase-slug>.md`; `name` in frontmatter equals the file stem.
+- Frontmatter: `name`, `description`, optional `metadata`, `title`, `aliases`, `tags`, `source`.
+- `aliases` and `tags` are inline lists; quote aliases containing commas.
+- Body: plain Markdown observations, no first-person narration or dead-end hypotheses.
+- Preserve every fact line, date, number, conflict, and superseded value.
+- Conflicts: `CONFLICT: <source A, date> says …; <source B, date> says …`.
+- Superseded values: `was X until <date>, per <source>`.
+- Links: bare `[[slug]]`, never a path or `.md`; stubs contain only `MOVED TO [[slug]]`.
+- Keep each entry below 100 KB; split by adding linked focused entries.
+"""
+
+
+def build_schema() -> str:
+    """返回种子 schema（只创建一次，不做自动覆盖）。"""
+    return _SCHEMA_TEXT
+
+
+def build_escalations(files: Dict[str, str], findings: Dict[str, list]) -> str:
+    """生成 red-flag 清单：lint 异常 + CONFLICT/Open question。"""
+    lines = ["# Escalations", "", "## Lint red flags", ""]
+    any_flag = False
+    for key in FINDING_KEYS:
+        if key == "oversized":
+            continue
+        items = findings.get(key) or []
+        if not items:
+            continue
+        any_flag = True
+        lines.append(f"- {key}: {len(items)} — {items[0]}")
+    if not any_flag:
+        lines.append("- none")
+    lines.extend(["", "## Conflicts and open questions", ""])
+    seen = set()
+    for rel, text in sorted(_entry_files(files).items()):
+        if STUB.match(text or ""):
+            continue
+        for raw in text.splitlines():
+            line = raw.strip().lstrip("-").strip()
+            if not re.search(r"(?i)CONFLICT|open question|unresolvable", line):
+                continue
+            key = (rel, line)
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(f"- `{rel}`: {line[:240]}")
+    if len(seen) == 0:
+        lines.append("- none")
+    lines.extend([
+        "", "## How to use", "",
+        "Resolve items here against original sources; update the linked entry, "
+        "never delete a fact line silently.", "",
+    ])
+    return "\n".join(lines)
+
+
 def build_skill() -> str:
     """生成 root `SKILL.md`（如何阅读本 wiki 的短说明）。"""
     return """---
@@ -430,6 +491,26 @@ def organize_wiki(root: Path, manifest: Optional[dict] = None, *,
         files["SKILL.md"] = skill_text
         changed.add("SKILL.md")
 
+    # schema 只种子化一次；之后被外部改动不自动覆盖，只在 stats 中标记。
+    schema_seeded = "_schema.md" not in files
+    schema_modified = False
+    if schema_seeded:
+        files["_schema.md"] = build_schema()
+        changed.add("_schema.md")
+    if manifest is not None:
+        saved_schema_sha = str(manifest.get("schema_sha1") or "")
+        current_schema_sha = hashlib.sha1(
+            files["_schema.md"].encode("utf-8")).hexdigest()
+        schema_modified = bool(saved_schema_sha
+                               and saved_schema_sha != current_schema_sha)
+        manifest["schema_sha1"] = current_schema_sha
+
+    findings = wiki_lint(files, large_bytes=large_bytes)
+    escalations_text = build_escalations(files, findings)
+    if files.get("escalations.md") != escalations_text:
+        files["escalations.md"] = escalations_text
+        changed.add("escalations.md")
+
     _save_files(root, files, changed)
     if manifest is not None and isinstance(manifest.get("files"), dict):
         for rel, record in list(manifest["files"].items()):
@@ -445,11 +526,12 @@ def organize_wiki(root: Path, manifest: Optional[dict] = None, *,
             meta, _ = parse_frontmatter(text)
             record["title"] = str(meta.get("title") or _stem(wiki_rel))
 
-    findings = wiki_lint(files, large_bytes=large_bytes)
     return {
         "changed": sorted(changed),
         "removed_stubs": removed,
         "left_stubs": left,
         "findings": findings,
         "summary": lint_summary(findings),
+        "schema_seeded": schema_seeded,
+        "schema_modified": schema_modified,
     }

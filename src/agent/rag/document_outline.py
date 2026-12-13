@@ -163,7 +163,18 @@ def extract_chapters(markdown: str) -> List[Chapter]:
         if prefix:
             chapters.append(Chapter(0, "前言", prefix))
 
+    # 单一顶层 H1 + 多个下级标题：H1 是文档标题，不是正文章节。
+    # 典型报告常写 `# 年度报告` 后紧跟多章 `##`；把它算成章节会让
+    # chapters JSON 与章节摘要多出一条空壳「年度报告」。
+    skip_first = False
+    if len(headings) >= 2 and headings[0][0] == 1:
+        h1_count = sum(1 for h in headings if h[0] == 1)
+        first_body = markdown[headings[0][3]:headings[1][2]].strip()
+        skip_first = h1_count == 1 and not first_body
+
     for i, (level, title, _start, end) in enumerate(headings):
+        if skip_first and i == 0:
+            continue
         next_start = headings[i + 1][2] if i + 1 < len(headings) else len(markdown)
         body = markdown[end:next_start].strip()
         if body or title:
@@ -181,7 +192,7 @@ def _split_lines(text: str) -> List[str]:
     return [ln.strip() for ln in re.split(r"\r\n|\r|\n", text)]
 
 
-def _looks_like_title(line: str) -> bool:
+def _looks_like_title(line: str, *, in_toc: bool = False) -> bool:
     """True if a line looks like a standalone heading (short, no sentence end)."""
     if _HTML_NOISE_RE.match(line):
         return False
@@ -189,7 +200,11 @@ def _looks_like_title(line: str) -> bool:
     if n < 2 or n > 80:
         return False
     # 不以句末标点结尾（标题一般无句号/逗号/分号）。
-    if line[-1] in "。，；：！？.,;:!?":
+    # 例外：短标题可以以问号/叹号结尾，如「人生为什么需要计划？」。
+    if line[-1] in "！？!?":
+        if n > 30 or any(p in line[:-1] for p in "。，；,;:："):
+            return False
+    elif line[-1] in "。，；：.,;:":
         return False
     # 明显噪声。
     if line.lower() in _NOISE_TITLES:
@@ -200,14 +215,16 @@ def _looks_like_title(line: str) -> bool:
     # 年份开头的正文行（如「1947）。《薄伽梵歌》…」「2007 年12月」）。
     if _YEAR_PREFIX_RE.match(line):
         return False
-    # PDF 页眉（「第二章 → 23」「第十章 ／ 147」）不是标题。
-    if _PDF_HEADER_PAGENO_RE.match(line):
-        return False
-    # 页眉变体：「章节名 + 页码」（「第二章 29」）和「页码 + 章节名」（「128 ／ 薄伽梵歌」）。
-    if _PDF_HEADER_CHAPTER_PAGENO_RE.match(line):
-        return False
-    if _PDF_HEADER_PAGENO_CHAPTER_RE.match(line):
-        return False
+    # PDF 页眉（「第二章 → 23」「第十章 ／ 147」）不是标题；但目录块里
+    # 「第一章 …… 12」是正常带页码目录项，必须保留。
+    if not in_toc:
+        if _PDF_HEADER_PAGENO_RE.match(line):
+            return False
+        # 页眉变体：「章节名 + 页码」「页码 + 章节名」。
+        if _PDF_HEADER_CHAPTER_PAGENO_RE.match(line):
+            return False
+        if _PDF_HEADER_PAGENO_CHAPTER_RE.match(line):
+            return False
     # 被截断的章节名（「三章」「一章」）不是标题。
     if _TRUNCATED_CN_CHAPTER_RE.match(line):
         return False
@@ -277,13 +294,24 @@ def _extract_from_toc_block(lines: List[str]) -> List[Chapter]:
 
     chapters: List[Chapter] = []
     seen = set()
-    for ln in lines[i + 1:]:
+    for j, ln in enumerate(lines[i + 1:], start=i + 1):
         # 终止条件：正文段落通常以句末标点结尾（目录标题一般不会）。
-        # 硬换行的 PDF 正文每行都短，无法靠行长度区分目录与正文，
-        # 但正文句以「。，；！？」结尾，目录标题则不会。
-        if len(ln) > 80 or (ln and ln[-1] in "。，；！？．,;!?"):
+        # 短标题可能以「？」/「!」结尾（如「人生为什么需要计划？」），
+        # 单凭标点会截断目录。只在整行是完整正文句时才判定为正文。
+        stripped = ln.strip()
+        # 目录与正文之间通常有空行；若空行后的下一非空行是带句中标点的
+        # 完整句子，则目录已结束（正文可能在下一行才以句号收尾）。
+        if not stripped and chapters:
+            nxt = next((x.strip() for x in lines[j + 1:] if x.strip()), "")
+            if len(nxt) >= 12 and any(p in nxt[:-1] for p in "，。；！？"):
+                break
+        if len(ln) > 80:
             break
-        if not _looks_like_title(ln):
+        if stripped and stripped[-1] in "。．.!！" and len(stripped) >= 8:
+            break
+        if stripped and stripped[-1] in "，；,;" and len(stripped) >= 25:
+            break
+        if not _looks_like_title(ln, in_toc=True):
             continue
         title = _normalize_title(ln)
         hit = _cn_section_match(title) or _cn_chapter_match(title) or _numbered_match(title)
@@ -378,9 +406,22 @@ def _toc_block_span(lines: List[str]) -> Optional[Tuple[int, int]]:
     seen_titles: set = set()
     while end < len(lines):
         ln = lines[end]
-        if len(ln) > 80 or (ln and ln[-1] in "。，；！？．,;!?"):
+        # 短标题可能以「？」/「!」结尾（如「人生为什么需要计划？」），
+        # 单凭标点会截断目录。只在整行是完整正文句时才判定为正文。
+        stripped = ln.strip()
+        # 目录与正文之间通常有空行；若空行后的下一非空行是带句中标点的
+        # 完整句子，则目录已结束（正文可能在下一行才以句号收尾）。
+        if not stripped and seen_titles:
+            nxt = next((x.strip() for x in lines[end + 1:] if x.strip()), "")
+            if len(nxt) >= 12 and any(p in nxt[:-1] for p in "，。；！？"):
+                break
+        if len(ln) > 80:
             break
-        if ln and _looks_like_title(ln):
+        if stripped and stripped[-1] in "。．.!！" and len(stripped) >= 8:
+            break
+        if stripped and stripped[-1] in "，；,;" and len(stripped) >= 25:
+            break
+        if ln and _looks_like_title(ln, in_toc=True):
             title = _normalize_title(ln)
             if title in seen_titles:
                 break           # 正文重现目录条目 → 目录块结束
@@ -422,7 +463,7 @@ def plain_text_to_markdown(text: str) -> str:
             out.append(ln)          # 目录块原样保留，不参与标题标记
             continue
         level = None
-        if ln and _looks_like_title(ln):
+        if ln and _looks_like_title(ln, in_toc=True):
             title = _normalize_title(ln)
             hit = (_cn_section_match(title) or _cn_chapter_match(title)
                    or _numbered_match(title))

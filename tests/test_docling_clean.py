@@ -307,3 +307,13 @@ def test_ebook_path_density():
     assert "第一段。" in out and "第二段。" in out
     assert "\n   \n" not in out
     assert "\n\n\n" not in out
+
+
+def test_code_fence_survives_both_cleaners():
+    md = (
+        "# 标题\n\n```python\ndef calc():\n    return 42\n```\n\n"
+        "正文内容。\n"
+    )
+    expected = "```python\ndef calc():\n    return 42\n```"
+    assert expected in clean_docling_markdown(md)
+    assert expected in clean_text(md)

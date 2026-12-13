@@ -210,6 +210,7 @@ def chunk_documents(
     overlap_percent: float = 0.05,
     embedding_function=None,
     use_semantic: bool = True,
+    semantic_threshold: float = 0.55,
 ) -> List[Dict[str, Any]]:
     """Chunk multiple documents with metadata.
 
@@ -250,6 +251,9 @@ def chunk_documents(
     # 重叠不能吃掉正文预算（overlap ≥ chunk_size 时 body 会退化成 min_chunk_size，
     # 叠加后必然超窗）；min_chunk_size 也不能反过来把正文顶过 chunk_size。
     eff_overlap = max(0, min(int(eff_overlap), chunk_size - min(min_chunk_size, chunk_size)))
+    # 80% 下限：禁止显著小于目标容量的碎片（短文档/尾片例外）。
+    min_chunk_size = max(int(min_chunk_size or 0), int(chunk_size * 0.8))
+    eff_overlap = max(0, min(eff_overlap, chunk_size - min_chunk_size))
     body_budget = max(min_chunk_size, chunk_size - eff_overlap)
     body_budget = max(1, min(body_budget, chunk_size))
     for doc in documents:
@@ -265,16 +269,40 @@ def chunk_documents(
             chunk_size, body_budget, eff_overlap, use_semantic,
             _TOKENIZER_PATH or "<heuristic>",
         )
+        # 原子块保护对所有模式生效：关闭语义切片时也不能把短表格/代码块切开。
+        protected_text = text
+        atomic_map: Dict[str, str] = {}
+        if not use_semantic:
+            try:
+                from .hybrid_chunker import _protect_atomic_blocks
+
+                protected_text, atomic_map = _protect_atomic_blocks(
+                    text, body_budget)
+            except Exception:
+                protected_text, atomic_map = text, {}
         if use_semantic:
-            chunks = _chunk_with_hybrid_fallback(
-                text, body_budget, eff_overlap, min_chunk_size, None,
-                embedding_function,
-            )
+            try:
+                chunks = _chunk_with_hybrid_fallback(
+                    text, body_budget, eff_overlap, min_chunk_size, None,
+                    embedding_function, semantic_threshold,
+                )
+            except TypeError as e:
+                # 兼容外部注入的旧签名 hook（测试/插件）。
+                if "argument" not in str(e).lower():
+                    raise
+                chunks = _chunk_with_hybrid_fallback(
+                    text, body_budget, eff_overlap, min_chunk_size, None,
+                    embedding_function,
+                )
         else:
             # 关闭语义切片：跳过混合/语义分片（不加载任何嵌入模型），直接按字数
             # （token）递归切分。递归分片确定性、可离线，且已保证切片是原文连续
             # 子串、不丢内容——适合用户明确不想做语义切片的场景。
-            chunks = chunk_text(text, body_budget, eff_overlap)
+            chunks = chunk_text(protected_text, body_budget, eff_overlap)
+        if atomic_map:
+            from .hybrid_chunker import _restore_atomic_blocks
+
+            chunks = [_restore_atomic_blocks(c, atomic_map) for c in chunks]
         doc_chunks = [
             {"source": source, "chunk_index": i, "text": chunk}
             for i, chunk in enumerate(chunks)
@@ -516,6 +544,7 @@ def _chunk_with_hybrid_fallback(
     min_chunk_size: int,
     overlap_percent: float,
     embedding_function=None,
+    semantic_threshold: float = 0.55,
 ) -> List[str]:
     """Hybrid-chunk first (structure + semantic), then semantic, then recursive.
 
@@ -536,6 +565,7 @@ def _chunk_with_hybrid_fallback(
             min_chunk_size=min_chunk_size,
             overlap_percent=overlap_percent,
             embedding_function=embedding_function,
+            semantic_threshold=semantic_threshold,
         )
         if hybrid:
             return hybrid
@@ -553,6 +583,7 @@ def _chunk_with_hybrid_fallback(
             min_chunk_size=min_chunk_size,
             overlap_percent=overlap_percent,
             embedding_function=embedding_function,
+            semantic_threshold=semantic_threshold,
         )
         if semantic is not None:
             return semantic

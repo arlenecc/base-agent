@@ -147,3 +147,10 @@ def test_chunk_documents_uses_semantic_when_available(topic_ef):
     assert all(c["text"].strip() for c in chunks)
     # chunk_index is sequential
     assert [c["chunk_index"] for c in chunks] == list(range(len(chunks)))
+
+
+def test_adaptive_semantic_threshold_is_clamped():
+    from agent.rag.semantic_chunker import _adaptive_semantic_threshold
+
+    assert _adaptive_semantic_threshold("短文本", object(), 0.55) == 0.55
+    assert _adaptive_semantic_threshold("短文本", object(), 2.0) == 0.55

@@ -3887,6 +3887,78 @@ class VectorStore:
         return [found[c] for c in uniq if c in found]
 
     @_store_op
+    def get_chunks_by_source(
+        self, source: str, limit: int = 200,
+    ) -> List[Dict[str, Any]]:
+        """按原始文档 source 取全部切片（wiki 词条溯源用）。
+
+        返回按 chunk_index 升序排列的 ``{id,text,source,chunk_index}``；
+        ``limit`` 防止异常文档把构建期拖死。
+        """
+        if not source:
+            return []
+        self._ensure_initialized()
+        table = self._ensure_table()
+        if table is None:
+            return []
+        esc = str(source).replace("'", "''")
+        cap = max(1, min(int(limit or 200), 1000))
+        try:
+            arrow = table.search().where(
+                f"source = '{esc}'", prefilter=True
+            ).select(["id", "text", "source", "chunk_index"]).limit(cap).to_arrow()
+        except Exception as e:
+            logger.warning("VectorStore: get_chunks_by_source 失败: %s", e)
+            return []
+        rows = arrow.to_pylist()
+        for row in rows:
+            try:
+                row["chunk_index"] = int(row.get("chunk_index"))
+            except (TypeError, ValueError):
+                row["chunk_index"] = 0
+        return sorted(rows, key=lambda r: int(r.get("chunk_index") or 0))
+
+    @_store_op
+    def get_chunks_by_sources(
+        self, sources: List[str], limit: int = 2000,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """批量按 source 取切片（wiki 构建期一次性建立溯源索引）。"""
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        unique = list(dict.fromkeys(str(s) for s in sources if s))
+        if not unique:
+            return out
+        self._ensure_initialized()
+        table = self._ensure_table()
+        if table is None:
+            return out
+        # limit 的语义是「每个 source 最多多少片」。此前把它作用在整批
+        # IN 查询上，多文档时后面的文档会被静默截断，导致溯源/气泡缺失。
+        cap = max(1, min(int(limit or 2000), 20000))
+        for src in unique:
+            clause = "source = '" + src.replace("'", "''") + "'"
+            try:
+                arrow = table.search().where(
+                    clause, prefilter=True
+                ).select(["id", "text", "source", "chunk_index"]).limit(
+                    cap).to_arrow()
+            except Exception as e:
+                logger.warning("VectorStore: get_chunks_by_sources 失败 %s: %s",
+                               src, e)
+                continue
+            rows = []
+            for row in arrow.to_pylist():
+                try:
+                    row["chunk_index"] = int(row.get("chunk_index") or 0)
+                except (TypeError, ValueError):
+                    row["chunk_index"] = 0
+                rows.append(row)
+            rows.sort(key=lambda r: int(r.get("chunk_index") or 0))
+            out[src] = rows
+        for rows in out.values():
+            rows.sort(key=lambda r: int(r.get("chunk_index") or 0))
+        return out
+
+    @_store_op
     def get_chunks_by_source_indices(
         self, source: str, indices: List[int],
     ) -> Dict[int, Dict[str, Any]]:

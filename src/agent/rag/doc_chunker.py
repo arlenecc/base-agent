@@ -6,7 +6,7 @@
 * 小节（3 级及以下标题）尽量不切分：章节超长时才在内部按小节整体装箱，
   单个小节仍超长才退回句子级语义切分，切点落在相邻句子相似度的低谷；
   句向量由 model2vec 静态嵌入计算（不是 ColBERT）；
-* 切片 2500~3000 字（末尾/短文档除外），1% overlap（仅句子级切分）；
+* 切片 2500~3000 字（末尾/短文档除外），5% overlap（仅句子级切分）；
 * 断点必须落在句子结束处；代码块、表格（不超长时）整体保留；
 * 章节结构失效时退回递归切分，禁止把一句话切成两半。
 """
@@ -20,7 +20,7 @@ import numpy as np
 
 DEFAULT_MAX_CHARS = 3000
 DEFAULT_MIN_CHARS = 2500
-DEFAULT_OVERLAP_RATIO = 0.01
+DEFAULT_OVERLAP_RATIO = 0.05
 DEFAULT_SEMANTIC_THRESHOLD = 0.55
 MIN_SEMANTIC_THRESHOLD = 0.15
 

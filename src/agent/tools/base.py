@@ -763,7 +763,9 @@ class ToolRegistry:
                 # 单位 = token（估算器已按 bge-small-zh 校准：中文 1 字/token）。
                 chunk_size=int(getattr(self.config, "rag_chunk_size", 800)),
                 chunk_overlap=int(getattr(self.config, "rag_chunk_overlap", 50)),
-                overlap_percent=float(getattr(self.config, "rag_chunk_overlap_percent", 0.10)),
+                overlap_percent=float(getattr(self.config, "rag_chunk_overlap_percent", 0.05)),
+                semantic_threshold=float(getattr(
+                    self.config, "rag_chunk_semantic_threshold", 0.55)),
                 use_semantic=bool(getattr(self.config, "rag_chunk_semantic", True)),
                 # 窗口夹紧用实际生效的本地模型（local 模式取 local_embedding_model），
                 # 避免 rag_embedding_model 的遗留值把 800 夹成 bge 的 510。
@@ -817,6 +819,20 @@ class ToolRegistry:
                 # RAG 检索模式四选一（vector/fast/decision/wiki）+ 决策判定参数。
                 rag_mode=str(getattr(self.config, "rag_mode", "vector") or "vector"),
                 rag_wiki_dir=str(getattr(self.config, "rag_wiki_dir", "") or ""),
+                wiki_two_stage=bool(getattr(
+                    self.config, "rag_wiki_two_stage", True)),
+                wiki_refine_delay_seconds=float(getattr(
+                    self.config, "rag_wiki_refine_delay_seconds", 2.0) or 0),
+                wiki_refine_batch=int(getattr(
+                    self.config, "rag_wiki_refine_batch", 10) or 10),
+                wiki_dream_enabled=bool(getattr(
+                    self.config, "rag_wiki_dream_enabled", True)),
+                wiki_dream_interval_hours=float(getattr(
+                    self.config, "rag_wiki_dream_interval_hours", 24.0) or 0),
+                wiki_dream_sample_size=int(getattr(
+                    self.config, "rag_wiki_dream_sample_size", 5) or 0),
+                wiki_dream_max_patches=int(getattr(
+                    self.config, "rag_wiki_dream_max_patches", 10) or 0),
                 wiki_aux_llm_getter=getattr(self, "_aux_llm_getter", None),
                 wiki_main_llm_getter=getattr(self, "_llm_getter", None),
                 rag_decision_model_backend=str(getattr(

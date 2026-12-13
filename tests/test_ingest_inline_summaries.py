@@ -103,3 +103,137 @@ def test_scheduler_skips_empty_chapter_and_advances(tmp_path):
     assert sched._process_book(
         None, cfg, "demo", str(md_path), info, books) is None
     assert [c["idx"] for c in book["chapters"]].count(0) == 1
+
+
+def test_core_summary_caps_single_long_sentence_and_separates_sentences():
+    from agent.rag.chapter_summarizer import ChapterSummaryScheduler
+
+    long = "结" * 200
+    out = ChapterSummaryScheduler._core_summary(long, 160, top_n=5)
+    assert len(out) <= 161 and out.endswith("…")
+
+    out = ChapterSummaryScheduler._core_summary(
+        "第一句。第二句。第三句。", 80, top_n=5)
+    assert "\n" in out
+
+
+def test_book_summary_covers_later_chapters():
+    from agent.rag.chapter_summarizer import ChapterSummaryScheduler
+
+    records = []
+    for i in range(30):
+        records.append({
+            "idx": i,
+            "title": f"第{i + 1}章",
+            "level": 1,
+            "summary": f"第{i + 1}章的核心结论与关键数字 {i}。",
+        })
+    out = ChapterSummaryScheduler._book_summary_from_chapters(records, 300)
+    assert "第30章" in out
+
+
+def test_book_summary_skips_empty_chapter_records():
+    from agent.rag.chapter_summarizer import ChapterSummaryScheduler
+
+    records = [
+        {"idx": 0, "title": "封面", "summary": "", "skipped": "empty"},
+        {"idx": 1, "title": "正文", "summary": "关键事实 42。"},
+    ]
+    out = ChapterSummaryScheduler._book_summary_from_chapters(records, 300)
+    assert "正文" in out and "关键事实 42" in out
+
+
+def test_inline_summary_marks_empty_chapter(tmp_path):
+    from agent.rag.chapter_summarizer import (
+        build_book_summaries_inline, load_summaries_state)
+
+    md = tmp_path / "doc.md"
+    md.write_text("# 文档标题\n\n## 封面\n\n## 正文\n\n有内容的正文。\n", encoding="utf-8")
+    build_book_summaries_inline(
+        str(tmp_path), "doc.md", md.read_text(encoding="utf-8"), md_path=str(md))
+    state = load_summaries_state(str(tmp_path))
+    records = state["books"]["doc.md"]["chapters"]
+    assert records[0].get("skipped") == "empty"
+    assert records[1]["summary"]
+
+
+class _FakeDigestStore:
+    def __init__(self):
+        self.docs = {}
+
+    def upsert_document(self, **kwargs):
+        self.docs[kwargs["doc_name"]] = kwargs
+
+    def get_document_digest(self, doc_name):
+        return self.docs.get(doc_name)
+
+
+def test_no_heading_document_has_consistent_digest_and_chapters(tmp_path, monkeypatch):
+    from agent.rag.engine import RAGEngine
+
+    engine = RAGEngine(
+        workspace=str(tmp_path), knowledge_base=str(tmp_path / "kb"),
+        embed_background=False)
+    store = _FakeDigestStore()
+    monkeypatch.setattr(engine, "_get_store", lambda: store)
+    md = tmp_path / "doc.md"
+    md.write_text("这是一段没有标题的正文。", encoding="utf-8")
+    digest = engine.build_and_store_digest(
+        "doc.md", md.read_text(encoding="utf-8"), md_path=str(md))
+
+    import json
+    rec = store.docs["doc.md"]
+    chapters = json.loads(rec["chapters"])
+    assert chapters == [{"level": 1, "title": "doc.md"}]
+    assert "doc.md" in digest
+    state = load_summaries_state(str(tmp_path))
+    assert state["books"]["doc.md"]["chapters"][0]["title"] == "doc.md"
+
+
+def test_summary_chapters_override_uses_real_ebook_chapters(tmp_path, monkeypatch):
+    import json
+    from agent.rag.engine import RAGEngine
+
+    engine = RAGEngine(
+        workspace=str(tmp_path), knowledge_base=str(tmp_path / "kb"),
+        embed_background=False)
+    store = _FakeDigestStore()
+    monkeypatch.setattr(engine, "_get_store", lambda: store)
+    md = tmp_path / "book.md"
+    md.write_text("# 书名\n\n# 目录\n- 第一章\n- 第二章\n\n## 第一章\n\n正文一。\n", encoding="utf-8")
+    engine.build_and_store_digest(
+        "book.md", md.read_text(encoding="utf-8"), md_path=str(md),
+        digest="# 目录\n- 第一章\n- 第二章",
+        chapters=[{"level": 1, "title": "第一章"}, {"level": 1, "title": "第二章"}],
+        summary_chapters=[
+            {"title": "第一章", "level": 1, "text": "真实第一章正文，结论 11。"},
+            {"title": "第二章", "level": 1, "text": "真实第二章正文，结论 22。"},
+        ])
+    state = load_summaries_state(str(tmp_path))
+    records = state["books"]["book.md"]["chapters"]
+    assert [r["title"] for r in records] == ["第一章", "第二章"]
+    assert "结论 22" in records[1]["summary"]
+    assert "书名" not in [r["title"] for r in records]
+
+
+def test_chapter_summaries_are_mode_gated(tmp_path, monkeypatch):
+    import json
+    from agent.rag.engine import RAGEngine
+
+    engine = RAGEngine(
+        workspace=str(tmp_path), knowledge_base=str(tmp_path / "kb"),
+        embed_background=False)
+    store = _FakeDigestStore()
+    monkeypatch.setattr(engine, "_get_store", lambda: store)
+    store.docs["in-library.md"] = {"doc_name": "in-library.md"}
+    state_path = tmp_path / "rag" / "chapter_summaries.json"
+    state_path.parent.mkdir(parents=True)
+    state_path.write_text(json.dumps({"books": {
+        "in-library.md": {"chapters": [
+            {"idx": 0, "title": "第一章", "summary": "结论。"}]},
+        "other.md": {"chapters": [
+            {"idx": 0, "title": "别书", "summary": "串书结论。"}]},
+    }}), encoding="utf-8")
+
+    assert engine.get_chapter_summaries("in-library.md")
+    assert engine.get_chapter_summaries("other.md") == []

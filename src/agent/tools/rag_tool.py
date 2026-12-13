@@ -34,6 +34,12 @@ _DEFAULT_SEARCH_DESCRIPTION = (
     "检索会把**所有召回切片**抽取核心观点句后注入上下文；完整原文仍以气泡"
     "展示给用户。请综合所有切片作答，不要声称看不到其余内容。"
 )
+_WIKI_SEARCH_DESCRIPTION = (
+    "在本地知识库中检索**资料内容**（Knowledge Wiki 模式）。仅当问题依赖用户"
+    "资料时使用；检索同时跑 wiki 词条 BM25 与原文本切片 BM25：wiki top1 的"
+    "Markdown 原文、原切片 top1 完整原文、补充核心观点句会一起注入上下文；"
+    "wiki、原切片、来源切片作为三类可点击气泡展示。请据此总结，不要编造。"
+)
 _READING_SEARCH_DESCRIPTION = (
     "在本地知识库中检索**资料内容**（检索阅读模式）。仅当问题依赖用户的资料时"
     "使用；「知识库里有什么/你能做什么」这类问题不适用——前者用 "
@@ -51,6 +57,16 @@ _DEFAULT_RAG_TOOLS_DESCRIPTION = (
     "- outline(book_name?): list all docs (no arg) or a document's outline\n"
     "- status(): knowledge-base status (chunks, sources)\n"
     "- ingest(force?): re-index the knowledge-base directory"
+)
+_WIKI_RAG_TOOLS_DESCRIPTION = (
+    "Unified local knowledge-base operations (Knowledge Wiki mode). op one of:\n"
+    "- search(query, top_k?, source?): dual-track wiki/chunk BM25. The wiki "
+    "entry top1, original chunk top1 and coverage-oriented core sentences "
+    "are injected; wiki/chunk/source-chunk hits stay available as clickable "
+    "reference chips. Do not invent content beyond them.\n"
+    "- outline(book_name?): list all docs (no arg) or a document's outline\n"
+    "- status(): knowledge-base status (chunks, sources)\n"
+    "- ingest(force?): re-index the knowledge-base directory\n"
 )
 _READING_RAG_TOOLS_DESCRIPTION = (
     "Unified local knowledge-base operations (retrieval-reading mode). op one of:\n"
@@ -89,6 +105,60 @@ def _wiki_enabled(engine: Any, config: Any) -> bool:
 
 def _is_graph_item(item: Dict[str, Any]) -> bool:
     return item.get("kind") in _GRAPH_KINDS
+
+
+def _labeled_attachments(items: list, kind: str, label: str) -> list:
+    """给一类命中生成气泡附件，按 (source, chunk_index) 类内去重。"""
+    out: list = []
+    seen = set()
+    for item in items or []:
+        source = str(item.get("source") or "")
+        try:
+            idx = item.get("chunk_index")
+            idx = None if idx is None else int(idx)
+        except (TypeError, ValueError):
+            idx = None
+        key = (source, idx)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "kind": kind,
+            "label": label,
+            "source": source,
+            "chunk_index": idx,
+            "score": float(item.get("score") or 0.0),
+            "text": str(item.get("text") or ""),
+            "used": True,
+        })
+    return out
+
+
+def _compact_core_sentences(items: list) -> str:
+    """把多个切片/来源切片合并后统一抽取核心观点句。"""
+    parts: list = []
+    seen = set()
+    for item in items or []:
+        source = str(item.get("source") or "")
+        try:
+            idx = int(item.get("chunk_index"))
+        except (TypeError, ValueError):
+            idx = 0
+        key = (source, idx)
+        if key in seen:
+            continue
+        seen.add(key)
+        name = os.path.basename(source) or "文档"
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        parts.append(f"[{name} · 第{idx + 1}片]\n{text}")
+    if not parts:
+        return "（无可抽取的补充切片。）"
+    summary = simplify_for_scoring("\n\n".join(parts), min_chars=0)
+    if len(summary) > _MAX_PRESENTATION_CHUNK_CHARS:
+        summary = summary[:_MAX_PRESENTATION_CHUNK_CHARS] + "…"
+    return summary
 
 
 def _chunk_attachments(items: list) -> list:
@@ -225,10 +295,12 @@ class RagSearchTool(Tool):
         # 工具描述随模式切换：阅读模式/展示模式下所有切片抽取核心观点句
         # 后注入，完整原文出气泡；描述必须与实际数据分流一致，否则模型会
         # 编造未提供的切片正文。
-        self.description = (
-            _READING_SEARCH_DESCRIPTION
-            if _reading_enabled(self._engine, config)
-            else _DEFAULT_SEARCH_DESCRIPTION)
+        if _wiki_enabled(self._engine, config):
+            self.description = _WIKI_SEARCH_DESCRIPTION
+        elif _reading_enabled(self._engine, config):
+            self.description = _READING_SEARCH_DESCRIPTION
+        else:
+            self.description = _DEFAULT_SEARCH_DESCRIPTION
 
     def run(self, query: str = "", top_k: Any = None, source: str = "") -> ToolResult:
         # 参数校验优先于引擎可用性：空参/非法参数无需触碰引擎，且必须拿到
@@ -293,29 +365,52 @@ class RagSearchTool(Tool):
             query[:80], top_k, source[:80],
         )
         try:
-            # 先取重排后的原始分片（含完整 text，未截断），供辅助模型通读归纳。
-            chunks = self._engine.search(query, top_k=top_k, source=source or None)
-            # Wiki 模式：直接把命中词条的 Markdown 原文注入上下文（不做
-            # 核心句/图谱格式加工），让模型基于原文总结；原文同时作气泡展示。
+            # Wiki 模式：双轨检索（wiki BM25 + 原文本切片 BM25），并给模型
+            # 同时提供两个 top1 + 去重后的补充核心句；三类命中都进气泡。
             if _wiki_enabled(self._engine, cfg):
-                if chunks:
-                    blocks = [
-                        f"--- wiki: {c.get('file_path') or c.get('source') or ''} "
-                        f"(score={c.get('score', 0):.4f}) ---\n"
-                        f"{c.get('text') or ''}"
-                        for c in chunks
-                    ]
-                    output = (
-                        f"Wiki 模式已召回 {len(blocks)} 个词条，以下为 Markdown 原文，"
-                        "请据此总结/回答，不要编造未给出的内容：\n\n"
-                        + "\n\n".join(blocks))
-                else:
-                    output = (
-                        "Wiki 模式未召回匹配词条。请提示用户换一个更具体的问题，"
-                        "或先同步知识库以构建 wiki 词条，不要编造内容。")
+                dual = self._engine.wiki_dual_search(
+                    query, top_k=top_k, source=source or None)
+                wiki_hits = list(dual.get("wiki") or [])
+                chunk_hits = list(dual.get("chunks") or [])
+                source_chunks = list(dual.get("source_chunks") or [])
+                blocks = []
+                if wiki_hits:
+                    top = wiki_hits[0]
+                    wiki_text = str(top.get("text") or "")
+                    if len(wiki_text) > _MAX_PRESENTATION_CHUNK_CHARS:
+                        wiki_text = (
+                            wiki_text[:_MAX_PRESENTATION_CHUNK_CHARS]
+                            + "\n…（词条过长，已截断；完整原文见气泡）")
+                    blocks.append(
+                        "[wiki top1 · Markdown 原文]\n"
+                        f"来源词条: {top.get('file_path') or top.get('source') or ''}\n"
+                        f"{wiki_text}")
+                if chunk_hits:
+                    top = chunk_hits[0]
+                    blocks.append(
+                        "[原文切片 top1 · 完整原文]\n"
+                        f"来源: {top.get('source') or ''} "
+                        f"(第 {int(top.get('chunk_index') or 0) + 1} 片)\n"
+                        f"{top.get('text') or ''}")
+                blocks.append(
+                    "[补充核心观点句 · 原文切片剩余 top2 + wiki 词条来源切片（去重）]\n"
+                    + _compact_core_sentences(dual.get("core_items") or []))
+                output = (
+                    "Wiki 双轨检索完成。请优先依据 wiki top1 与原文切片 top1 "
+                    "总结回答，并参考补充核心观点句；不要编造未给出的内容。\n\n"
+                    + "\n\n".join(blocks))
+                attachments = []
+                attachments.extend(_labeled_attachments(
+                    chunk_hits[:3], "chunk", "原文切片"))
+                attachments.extend(_labeled_attachments(
+                    wiki_hits[:3], "wiki", "Wiki词条"))
+                attachments.extend(_labeled_attachments(
+                    source_chunks, "source_chunk", "来源切片"))
                 return ToolResult(
                     success=True, output=_cap_output(output),
-                    attachments=_chunk_attachments(chunks))
+                    attachments=attachments)
+            # 先取重排后的原始分片（含完整 text，未截断），供辅助模型通读归纳。
+            chunks = self._engine.search(query, top_k=top_k, source=source or None)
             # 检索阅读模式：所有召回切片都抽取核心观点句后注入，保证覆盖面；
             # 完整原文仍作为可点击气泡附在回复末尾。
             if reading_mode:
@@ -721,8 +816,10 @@ class RagToolsTool(_FanoutTool):
 
     def bind(self, config: Any, registry: ToolRegistry) -> None:
         super().bind(config, registry)
-        self.description = (
-            _READING_RAG_TOOLS_DESCRIPTION
-            if _reading_enabled(
-                getattr(self._sub_tools.get("search"), "_engine", None), config)
-            else _DEFAULT_RAG_TOOLS_DESCRIPTION)
+        engine = getattr(self._sub_tools.get("search"), "_engine", None)
+        if _wiki_enabled(engine, config):
+            self.description = _WIKI_RAG_TOOLS_DESCRIPTION
+        elif _reading_enabled(engine, config):
+            self.description = _READING_RAG_TOOLS_DESCRIPTION
+        else:
+            self.description = _DEFAULT_RAG_TOOLS_DESCRIPTION

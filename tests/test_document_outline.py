@@ -350,3 +350,35 @@ def test_marked_headings_survive_clean_text():
     cleaned = clean_text(md)
     assert "# 第一章 引言" in cleaned
     assert "# 第二章 方法" in cleaned
+
+
+def test_plain_toc_keeps_question_mark_title_and_stops_before_body():
+    text = """目录
+引言
+人生为什么需要计划？
+如何制定计划
+方法
+
+他，设计了明治神宫的森林和日比谷公园，被称为日本的公园之父。
+"""
+    titles = [c.title for c in extract_chapters_plain(text)]
+    assert "人生为什么需要计划？" in titles
+    assert "如何制定计划" in titles
+    assert not any("明治神宫" in t for t in titles)
+
+
+def test_markdown_heading_inside_fence_is_not_chapter():
+    text = """# 真实章节
+
+正文。
+
+```python
+# 这是代码注释，不是标题
+```
+
+## 另一章
+
+更多正文。
+"""
+    titles = [c.title for c in extract_chapters(text)]
+    assert titles == ["真实章节", "另一章"]

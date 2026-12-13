@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from ..atomic_io import atomic_write_json
+from ..atomic_io import atomic_write_json, atomic_write_text, backup_corrupt
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +28,11 @@ logger = logging.getLogger(__name__)
 BM25_WEIGHTS: Tuple[float, ...] = (0.0, 10.0, 5.0, 3.0, 1.0)
 _FIELDS = ("file_path", "title", "tags", "links", "body")
 _MANIFEST = ".wiki-build.json"
+# v2 增加 manifest 中的切片溯源；v3 把切片引用从 wiki Markdown 展示中移除；
+# v4 增加源文件 stat 签名；v5 增加两阶段 stage（draft/final）状态。
+_MANIFEST_VERSION = 5
 # 质检/组织层生成的元文件不参与 FTS 索引，也不算"词条文件"。
-_META_FILES = {"_index.md", "SKILL.md", "_schema.md"}
+_META_FILES = {"_index.md", "SKILL.md", "_schema.md", "escalations.md"}
 
 # 与 tools/knowledge-wiki/utilities.py:392 的 WIKILINK 保持一致；容忍
 # [[slug#anchor|label]]/[[实体|显示名]] 两种写法，取 pipe 前的实体名。
@@ -66,6 +69,15 @@ _STOPWORDS = {
 
 def _safe_text(value: Any) -> str:
     return "" if value is None else str(value)
+
+
+def _stat_sig(path: Path) -> str:
+    """文件 mtime+size 签名：用于增量跳过，避免每次问答全量读取+hash。"""
+    try:
+        st = path.stat()
+        return f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+    except OSError:
+        return ""
 
 
 def alias_list(raw: Any) -> List[str]:
@@ -119,6 +131,7 @@ def parse_frontmatter(text: str) -> Tuple[Dict[str, str], str]:
 def render_frontmatter(meta: Dict[str, Any]) -> str:
     """渲染 frontmatter：兼容主应用 title/tags 与 cookbook name/description。"""
     lines = ["---"]
+    # source_chunks 只存 manifest/SQLite，不写进 wiki Markdown，避免词条难读。
     for key in ("name", "description", "metadata", "title", "aliases",
                 "tags", "source"):
         value = meta.get(key)
@@ -134,6 +147,20 @@ def render_frontmatter(meta: Dict[str, Any]) -> str:
         lines.append(f"{key}: {rendered}")
     lines.append("---")
     return "\n".join(lines) + "\n"
+
+
+def parse_source_chunks(raw: Any) -> List[Dict[str, Any]]:
+    """解析 frontmatter 的 `source_chunks: [source#idx, ...]`。"""
+    out: List[Dict[str, Any]] = []
+    for item in alias_list(raw):
+        if "#" not in item:
+            continue
+        source, _, idx = item.rpartition("#")
+        try:
+            out.append({"source": source, "chunk_index": int(idx)})
+        except ValueError:
+            continue
+    return out
 
 
 def extract_wikilinks(text: str) -> List[str]:
@@ -288,11 +315,14 @@ class WikiStore:
                     updated REAL NOT NULL,
                     raw_title TEXT,
                     raw_tags TEXT,
-                    raw_links TEXT
+                    raw_links TEXT,
+                    source_md TEXT,
+                    source_chunks TEXT
                 )
             """)
             # 旧库升级：补齐新增列（CREATE TABLE IF NOT EXISTS 不会改已有表）。
-            for column in ("raw_title", "raw_tags", "raw_links"):
+            for column in ("raw_title", "raw_tags", "raw_links",
+                           "source_md", "source_chunks"):
                 try:
                     conn.execute(f"ALTER TABLE wiki_meta ADD COLUMN {column} TEXT")
                 except sqlite3.OperationalError:
@@ -302,8 +332,19 @@ class WikiStore:
     def rebuild(self) -> int:
         """从 wiki 目录下的全部 Markdown 重建索引，返回词条数。"""
         self.ensure_schema()
+        manifest: Dict[str, Any] = {}
+        try:
+            loaded = json.loads((self.root / _MANIFEST).read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict):
+                manifest = loaded["files"]
+        except (OSError, ValueError):
+            pass
+        by_wiki_rel = {
+            _safe_text(r.get("wiki")): r for r in manifest.values()
+            if isinstance(r, dict)
+        }
         files = sorted(
-            p for p in self.root.rglob("*.md")
+            p for p in self.root.glob("*.md")
             if p.is_file() and p.name not in _META_FILES)
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM wiki")
@@ -324,12 +365,20 @@ class WikiStore:
                         "(file_path,title,tags,links,body) VALUES (?,?,?,?,?)",
                         (rel, _fts_tokens(title), _fts_tokens(" ".join(tags)),
                          _fts_tokens(" ".join(links)), _fts_tokens(clean)))
+                    record = by_wiki_rel.get(rel) or {}
+                    source_md = _safe_text(record.get("source_md"))
+                    if not source_md:
+                        source_md = _safe_text(meta.get("source"))
+                    chunks = record.get("source_chunks") or meta.get("source_chunks") or []
+                    if isinstance(chunks, str):
+                        chunks = parse_source_chunks(chunks)
                     conn.execute(
                         "INSERT OR REPLACE INTO wiki_meta "
-                        "(file_path,sha1,updated,raw_title,raw_tags,raw_links) "
-                        "VALUES (?,?,?,?,?,?)",
+                        "(file_path,sha1,updated,raw_title,raw_tags,raw_links,"
+                        "source_md,source_chunks) VALUES (?,?,?,?,?,?,?,?)",
                         (rel, hashlib.sha1(text.encode("utf-8")).hexdigest(),
-                         time.time(), title, " ".join(tags), " ".join(links)))
+                         time.time(), title, " ".join(tags), " ".join(links),
+                         source_md, json.dumps(chunks, ensure_ascii=False)))
                     count += 1
                 except (OSError, sqlite3.Error) as e:
                     logger.warning("wiki 索引跳过 %s: %s", path, e)
@@ -350,14 +399,21 @@ class WikiStore:
             "COALESCE(meta.raw_title, wiki.title),"
             "COALESCE(meta.raw_tags, wiki.tags),"
             "COALESCE(meta.raw_links, wiki.links),"
+            "COALESCE(meta.source_md, ''),"
+            "COALESCE(meta.source_chunks, '[]'),"
             f"-bm25(wiki,{weights}) AS score "
             "FROM wiki LEFT JOIN wiki_meta AS meta ON meta.file_path = wiki.file_path "
             "WHERE wiki MATCH ?"
         )
         params: List[Any] = [match]
         if source:
-            sql += r" AND file_path LIKE ? ESCAPE '\'"
-            params.append(f"%{_escape_like(source.strip())}%")
+            # wiki 词条文件名是内容 hash slug，按 source 定向检索必须匹配
+            # wiki_meta 里保存的 source markdown / 原始文档名。
+            needle = f"%{_escape_like(source.strip())}%"
+            sql += (r" AND (wiki.file_path LIKE ? ESCAPE '\'"
+                    r" OR COALESCE(meta.source_md, '') LIKE ? ESCAPE '\'"
+                    r" OR COALESCE(meta.source_chunks, '') LIKE ? ESCAPE '\')")
+            params.extend([needle, needle, needle])
         sql += f" ORDER BY bm25(wiki,{weights}) ASC LIMIT ?"
         params.append(max(1, min(int(top_k or 5), 20)))
         try:
@@ -367,7 +423,7 @@ class WikiStore:
             logger.warning("wiki FTS5 检索失败: %s", e)
             return []
         results: List[Dict[str, Any]] = []
-        for file_path, title, tags, links, score in rows:
+        for file_path, title, tags, links, source_md, chunks_json, score in rows:
             path = self.root / file_path
             try:
                 path.resolve().relative_to(self.root.resolve())
@@ -377,12 +433,20 @@ class WikiStore:
                 text = path.read_text(encoding="utf-8")
             except OSError:
                 continue
+            try:
+                source_chunks = json.loads(chunks_json or "[]")
+                if not isinstance(source_chunks, list):
+                    source_chunks = []
+            except (TypeError, ValueError):
+                source_chunks = []
             results.append({
                 "source": str(path),
                 "file_path": file_path,
                 "title": " ".join(title.split()),
                 "tags": " ".join(tags.split()),
                 "links": " ".join(links.split()),
+                "source_md": source_md,
+                "source_chunks": source_chunks,
                 "score": float(score or 0.0),
                 "text": text,
                 "wiki_mode": True,
@@ -417,11 +481,35 @@ class WikiBuilder:
 
     def __init__(self, wiki_root: str | Path, source_dir: str | Path, *,
                  aux_llm_getter: Optional[Callable[[], Any]] = None,
-                 main_llm_getter: Optional[Callable[[], Any]] = None):
+                 main_llm_getter: Optional[Callable[[], Any]] = None,
+                 source_chunk_resolver: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+                 phase: str = "auto",
+                 two_stage: bool = False,
+                 outline_getter: Optional[Callable[[str], str]] = None,
+                 full_text_getter: Optional[Callable[[str], str]] = None,
+                 priority_rels: Optional[Iterable[str]] = None,
+                 refine_limit: int = 0,
+                 dream_enabled: bool = True,
+                 dream_interval_hours: float = 24.0,
+                 dream_sample_size: int = 5,
+                 dream_max_patches: int = 10):
         self.root = Path(wiki_root)
         self.source_dir = Path(source_dir)
         self.aux_llm_getter = aux_llm_getter
         self.main_llm_getter = main_llm_getter
+        # rel(markdown cache) → [{source, chunk_index, doc_name, text}]，
+        # 由 RAGEngine 注入；构建期把切片引用写进 manifest/frontmatter。
+        self.source_chunk_resolver = source_chunk_resolver
+        self.phase = "refine" if phase == "refine" else "auto"
+        self.two_stage = bool(two_stage)
+        self.outline_getter = outline_getter
+        self.full_text_getter = full_text_getter
+        self.priority_rels = list(dict.fromkeys(priority_rels or []))
+        self.refine_limit = max(0, int(refine_limit or 0))
+        self.dream_enabled = bool(dream_enabled)
+        self.dream_interval_hours = float(dream_interval_hours or 0)
+        self.dream_sample_size = int(dream_sample_size or 0)
+        self.dream_max_patches = int(dream_max_patches or 0)
 
     def _pick_client(self) -> Tuple[Any, str, str]:
         if self.aux_llm_getter is not None:
@@ -518,6 +606,32 @@ class WikiBuilder:
             "title": title, "aliases": aliases, "tags": tags, "source": rel,
         }) + f"# {title}\n\n" + clean_body + "\n"
 
+    def _distill_once(self, rel: str, text: str, client: Any,
+                      kv_group: str, name: str) -> str:
+        """第一阶段：一个文件（目录+摘要）一次模型调用，尽快产出 draft。"""
+        if client is None:
+            return self._deterministic_entry(rel, text, name)
+        user = f"源文件: {rel}\n\n{(text or '')[:20_000]}"
+        out = _chat(client, self.SYSTEM, user,
+                    max_tokens=min(4096, 768 + len(text) // 3),
+                    kv_group=kv_group).strip()
+        if out.startswith("```"):
+            out = re.sub(r"^```[^\n]*\n?", "", out)
+            out = re.sub(r"\n```$", "", out).strip()
+        if not out:
+            out = self._deterministic_entry(rel, text, name)
+        meta, body = parse_frontmatter(out)
+        title = _safe_text(meta.get("title")).strip() or Path(rel).stem
+        aliases = alias_list(meta.get("aliases"))
+        tags = alias_list(meta.get("tags")) or aliases
+        description = (_safe_text(meta.get("description")).strip()
+                       or next((ln.strip().lstrip("#").strip()
+                                for ln in body.splitlines() if ln.strip()), title))
+        return render_frontmatter({
+            "name": name, "description": description[:240],
+            "title": title, "aliases": aliases, "tags": tags, "source": rel,
+        }) + body.lstrip("\n")
+
     def _distill(self, rel: str, text: str, client: Any,
                  kv_group: str, name: str) -> str:
         if client is None:
@@ -567,31 +681,72 @@ class WikiBuilder:
                 if isinstance(loaded, dict) and isinstance(loaded.get("files"), dict):
                     manifest = loaded
             except (OSError, ValueError):
-                pass
+                if manifest_path.exists():
+                    backup_corrupt(str(manifest_path))
+                manifest = {"files": {}}
+            if int(manifest.get("version") or 0) < _MANIFEST_VERSION:
+                force = True  # 旧 manifest 无切片溯源，强制重建一次
+            manifest["version"] = _MANIFEST_VERSION
             store = WikiStore(self.root)
             # 仅在本次确有变更 / DB 不存在 / manifest 被外部改动时重建 FTS5。
             # 否则每次问答都 DELETE+重插全库，检索延迟随语料线性增长。
             needs_rebuild = bool(force or not store.db_path.exists())
             files = (sorted(p for p in self.source_dir.rglob("*.md")
                             if p.is_file()) if self.source_dir.is_dir() else [])
+            if self.phase == "refine" and self.priority_rels:
+                # 热点优先：同轮后台细化先处理用户刚刚命中的文档。
+                hot_index = {rel: i for i, rel in enumerate(self.priority_rels)}
+                files.sort(key=lambda p: (
+                    hot_index.get(p.relative_to(self.source_dir).as_posix(),
+                                  len(hot_index)),
+                    p.name))
             client, label, kv_group = self._pick_client()
             stats = {"files": len(files), "built": 0, "skipped": 0,
-                     "client": label, "removed": 0, "index_rebuilt": False}
+                     "client": label, "removed": 0, "index_rebuilt": False,
+                     "phase": self.phase, "drafts": 0, "refined": 0,
+                     "refine_pending": False, "refined_rels": []}
             current_rels = set()
             expected_wiki = set()
+            refined_this_pass = 0
             for index, path in enumerate(files, 1):
                 try:
                     rel = path.relative_to(self.source_dir).as_posix()
                 except ValueError:
                     continue
                 current_rels.add(rel)
+                old = manifest["files"].get(rel)
+                old_stage = _safe_text(old.get("stage")) if isinstance(old, dict) else ""
+                # 单轮 refine 限量：热点已优先排前，剩余 draft 留到后续轮次。
+                if (self.phase == "refine" and self.refine_limit > 0
+                        and old_stage == "draft"
+                        and refined_this_pass >= self.refine_limit):
+                    wiki_rel = _safe_text(old.get("wiki")) if isinstance(old, dict) else ""
+                    wiki_path = self.root / wiki_rel if wiki_rel else None
+                    if wiki_path is not None and wiki_path.is_file():
+                        expected_wiki.add(wiki_rel)
+                    stats["refine_pending"] = True
+                    continue
+                # refine 阶段只处理 draft 词条；已 final 的保持不动。
+                if (self.phase == "refine" and old_stage == "final"
+                        and not force):
+                    wiki_rel = _safe_text(old.get("wiki"))
+                    wiki_path = self.root / wiki_rel if wiki_rel else None
+                    if wiki_path is not None and wiki_path.is_file():
+                        expected_wiki.add(wiki_rel)
+                    stats["skipped"] += 1
+                    continue
                 try:
-                    text = path.read_text(encoding="utf-8")
+                    st = path.stat()
+                    stat_sig = f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
                 except OSError:
                     continue
-                digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
-                old = manifest["files"].get(rel)
-                if not force and isinstance(old, dict) and old.get("sha1") == digest:
+                text: Optional[str] = None
+                digest = ""
+                # 快速路径：stat 未变 + wiki 文件 hash 未变 → 不读源文件，
+                # 避免每次问答 O(全语料) 的文件读取与 SHA1。
+                if (not force and isinstance(old, dict)
+                        and not (self.phase == "refine" and old_stage == "draft")
+                        and old.get("stat_sig") == stat_sig):
                     wiki_rel = _safe_text(old.get("wiki"))
                     wiki_path = self.root / wiki_rel if wiki_rel else None
                     if (wiki_path is not None and wiki_path.is_file()
@@ -599,14 +754,82 @@ class WikiBuilder:
                                 wiki_path.read_bytes()).hexdigest()):
                         expected_wiki.add(wiki_rel)
                         stats["skipped"] += 1
+                        if self.phase == "auto" and old_stage == "draft":
+                            stats["refine_pending"] = True
                         continue
-                    # 外部改写了 wiki 文件 / 旧 manifest 无 wiki_sha1。
+                    needs_rebuild = True
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()
+                except OSError:
+                    continue
+                if (not force and isinstance(old, dict)
+                        and old.get("sha1") == digest
+                        and not (self.phase == "refine" and old_stage == "draft")):
+                    wiki_rel = _safe_text(old.get("wiki"))
+                    wiki_path = self.root / wiki_rel if wiki_rel else None
+                    if (wiki_path is not None and wiki_path.is_file()
+                            and old.get("wiki_sha1") == hashlib.sha1(
+                                wiki_path.read_bytes()).hexdigest()):
+                        # stat 变化但内容未变：补写签名，不重建词条。
+                        old["stat_sig"] = stat_sig
+                        expected_wiki.add(wiki_rel)
+                        stats["skipped"] += 1
+                        if self.phase == "auto" and old_stage == "draft":
+                            stats["refine_pending"] = True
+                        continue
                     needs_rebuild = True
                 # name/wiki_rel 用内容 hash 生成稳定 ASCII slug，满足 cookbook
                 # 的 SLUG_RULE，同时保证源文件变化时旧副本可被精确替换。
                 name = f"w-{digest[:12]}"
                 wiki_rel = f"{name}.md"
-                wiki_text = self._distill(rel, text, client, kv_group, name)
+                # 两阶段：auto 用摘要快速初稿；refine 用全切片细化。
+                stage = "final"
+                source_text = text or ""
+                if self.two_stage and self.outline_getter is not None and self.phase == "auto":
+                    try:
+                        outline_text = _safe_text(
+                            self.outline_getter(rel)).strip()
+                    except Exception as e:
+                        logger.warning("wiki 摘要输入失败 %s: %s", rel, e)
+                        outline_text = ""
+                    if outline_text:
+                        source_text = outline_text
+                        stage = "draft"
+                elif (self.two_stage and self.full_text_getter is not None
+                      and self.phase == "refine"):
+                    try:
+                        full_text = _safe_text(
+                            self.full_text_getter(rel)).strip()
+                    except Exception as e:
+                        logger.warning("wiki 全切片输入失败 %s: %s", rel, e)
+                        full_text = ""
+                    if full_text:
+                        source_text = full_text
+                    stage = "final"
+                if stage == "draft":
+                    wiki_text = self._distill_once(
+                        rel, source_text, client, kv_group, name)
+                else:
+                    wiki_text = self._distill(
+                        rel, source_text, client, kv_group, name)
+                # 切片级溯源：构建期解析 source markdown → 原始文档切片引用。
+                source_chunks: List[Dict[str, Any]] = []
+                if self.source_chunk_resolver is not None:
+                    try:
+                        raw_chunks = self.source_chunk_resolver(rel) or []
+                        for chunk in raw_chunks:
+                            if not isinstance(chunk, dict):
+                                continue
+                            source_chunks.append({
+                                "source": _safe_text(chunk.get("source")),
+                                "chunk_index": chunk.get("chunk_index"),
+                                "doc_name": _safe_text(chunk.get("doc_name")),
+                            })
+                    except Exception as e:
+                        logger.warning("wiki 切片溯源解析失败 %s: %s", rel, e)
+                # source_chunks 只进 manifest/SQLite；wiki Markdown 里只展示
+                # source 来源文件，保持词条可读。
                 wiki_sha1 = hashlib.sha1(wiki_text.encode("utf-8")).hexdigest()
                 # 源文件变化会生成新文件名；必须删掉旧词条，否则 rebuild()
                 # 会把旧副本一起索引，检索返回过期 Markdown。
@@ -620,16 +843,28 @@ class WikiBuilder:
                             stats["removed"] += 1
                     except (ValueError, OSError):
                         pass
-                (self.root / wiki_rel).write_text(wiki_text, encoding="utf-8")
+                atomic_write_text(str(self.root / wiki_rel), wiki_text)
                 entry_meta, _ = parse_frontmatter(wiki_text)
                 manifest["files"][rel] = {
                     "sha1": digest, "wiki": wiki_rel,
+                    "stat_sig": stat_sig,
                     "wiki_sha1": wiki_sha1,
+                    "source_md": rel,
+                    "source_chunks": source_chunks,
+                    "stage": stage,
+                    "built_at": time.time(),
                     "title": (_safe_text(entry_meta.get("title")).strip()
                               or Path(rel).stem),
                 }
                 expected_wiki.add(wiki_rel)
                 needs_rebuild = True
+                if stage == "draft":
+                    stats["drafts"] += 1
+                    stats["refine_pending"] = True
+                else:
+                    stats["refined"] += 1
+                    refined_this_pass += 1
+                    stats["refined_rels"].append(rel)
                 stats["built"] += 1
                 if progress is not None:
                     try:
@@ -641,17 +876,55 @@ class WikiBuilder:
                     continue
                 wiki_rel = _safe_text(record.get("wiki") if isinstance(record, dict) else "")
                 if wiki_rel:
+                    stale_path = self.root / wiki_rel
                     try:
-                        (self.root / wiki_rel).unlink()
-                    except OSError:
+                        stale_path.resolve().relative_to(self.root.resolve())
+                        stale_path.unlink()
+                    except (ValueError, OSError):
                         pass
                 manifest["files"].pop(rel, None)
                 stats["removed"] += 1
+            # Dreaming 抽检 consolidation：只在 final/refine 阶段执行，
+            # 避免拖慢第一阶段"尽快可用"的 draft 构建。
+            from .wiki_dream import dream_consolidate
+
+            allow_dream = not (
+                self.two_stage and self.phase == "auto"
+                and stats.get("refine_pending"))
+            dream_stats = dream_consolidate(
+                self.root, self.source_dir, manifest,
+                enabled=self.dream_enabled and allow_dream,
+                interval_hours=self.dream_interval_hours,
+                sample_size=self.dream_sample_size,
+                max_patches=self.dream_max_patches,
+                force=force and allow_dream,
+                prefer_rels=self.priority_rels)
+            stats["dream"] = {
+                "enabled": dream_stats.get("enabled"),
+                "ran": dream_stats.get("ran"),
+                "checked": dream_stats.get("checked", 0),
+                "findings": dream_stats.get("findings", 0),
+                "patched": dream_stats.get("patched", 0),
+            }
+            if dream_stats.get("changed"):
+                needs_rebuild = True
+
             # 组织层：合并重复 → 规范双链 → 清 stub → _index.md / SKILL.md → lint。
             # 无变化且元文件齐全时跳过，保持检索路径轻量。
             meta_missing = any(
                 not (self.root / name).is_file()
-                for name in ("_index.md", "SKILL.md"))
+                for name in ("_index.md", "SKILL.md", "_schema.md",
+                             "escalations.md"))
+            # schema 是种子文件：外部改动不自动覆盖，但必须能上报。
+            saved_schema_sha = _safe_text(manifest.get("schema_sha1"))
+            schema_path = self.root / "_schema.md"
+            try:
+                current_schema_sha = hashlib.sha1(
+                    schema_path.read_bytes()).hexdigest()
+                stats["schema_modified"] = bool(
+                    saved_schema_sha and current_schema_sha != saved_schema_sha)
+            except OSError:
+                stats["schema_modified"] = False
             if needs_rebuild or meta_missing:
                 from .wiki_quality import organize_wiki
 
@@ -664,6 +937,8 @@ class WikiBuilder:
                                  for k, v in organized["findings"].items()},
                 }
                 stats["lint_summary"] = organized["summary"]
+                stats["schema_seeded"] = organized.get("schema_seeded", False)
+                stats["schema_modified"] = organized.get("schema_modified", False)
                 if any(rel not in _META_FILES for rel in organized["changed"]):
                     needs_rebuild = True
             else:
@@ -672,7 +947,7 @@ class WikiBuilder:
 
             actual_wiki = {
                 p.relative_to(self.root).as_posix()
-                for p in self.root.rglob("*.md")
+                for p in self.root.glob("*.md")
                 if p.is_file() and p.name not in _META_FILES
             }
             expected_wiki = {

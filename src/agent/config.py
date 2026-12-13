@@ -104,11 +104,13 @@ class AgentConfig:
     # 800 token 远小于窗口，嵌入不会被截断；更大分片能保留更完整语义、减少
     # 分片数与检索噪声。切到 bge（512 窗口）时请把本值调回 ≤510。
     rag_chunk_size: int = 800
-    # 相邻分片重叠：overlap_percent 生效时按 chunk_size 百分比计算
-    # （500 × 10% = 50 token）；rag_chunk_overlap 仅作无百分比时的兜底，
-    # 两者保持同一比例（10%）。
-    rag_chunk_overlap: int = 50
-    rag_chunk_overlap_percent: float = 0.10
+    # 相邻分片重叠：固定按 5% 计算（800 × 5% = 40 token）；
+    # rag_chunk_overlap 仅作无百分比时的兜底，保持同一比例。
+    rag_chunk_overlap: int = 40
+    rag_chunk_overlap_percent: float = 0.05
+    # 语义切分的相似度阈值：默认 0.55，按相邻句相似度分布自适应，
+    # 下限 0.15（越低越容易在语义低谷断开）。
+    rag_chunk_semantic_threshold: float = 0.55
     # 是否启用语义切片：True（默认）走「混合分片 → 语义分片 → 递归分片」三级回退，
     # 按语义边界切分；False 时跳过语义/混合分片，直接按字数（token）递归切分，
     # 不加载任何嵌入模型，适合追求确定性 / 离线 / 不希望语义切片的场景。
@@ -177,6 +179,18 @@ class AgentConfig:
     rag_mode: str = "vector"
     # Wiki 根目录；留空 = <workspace>/wiki。词条 Markdown 与 FTS5 索引均在此。
     rag_wiki_dir: str = ""
+    # Wiki 两阶段提取：先用目录/章节摘要/全书摘要快速出可用初稿，
+    # 再在后台读取全文切片细化；关闭时保持原来的单阶段完整提取。
+    rag_wiki_two_stage: bool = True
+    rag_wiki_refine_delay_seconds: float = 2.0
+    # 每轮后台 refine 最多处理多少 draft；热点文件优先进入该批次。
+    rag_wiki_refine_batch: int = 10
+    # Wiki dreaming consolidation：定时轮换抽检源文档与词条，发现漏掉的数字/
+    # 日期/CONFLICT 等高价值事实时回补，并更新 FTS5 索引。
+    rag_wiki_dream_enabled: bool = True
+    rag_wiki_dream_interval_hours: float = 24.0
+    rag_wiki_dream_sample_size: int = 5
+    rag_wiki_dream_max_patches: int = 10
     # 决策判定模式的模型后端：mlx-vlm（默认，Meteor readout 头协议）、
     # mlx-lm / gguf（生成式输出 0-100 相关性数字）。
     rag_decision_model_backend: str = "mlx-vlm"
@@ -556,12 +570,16 @@ class AgentConfig:
                    "rag_reading_chunk_min",
                    "rag_decision_coarse_k", "rag_decision_core_top",
                    "rag_decision_top_n",
+                   "rag_wiki_refine_batch", "rag_wiki_dream_sample_size",
+                   "rag_wiki_dream_max_patches",
                    "rsi_k", "rsi_auto_max_per_day",
                    "rsi_editor_max_iterations", "rsi_token_budget")
     _FLOAT_FIELDS = ("temperature", "top_p", "min_p", "repetition_penalty",
                      "request_timeout", "context_shrink_ratio",
                      "rag_rerank_min_similarity",
-                     "rag_chunk_overlap_percent",
+                     "rag_chunk_overlap_percent", "rag_chunk_semantic_threshold",
+                     "rag_wiki_refine_delay_seconds",
+                     "rag_wiki_dream_interval_hours",
                      "rag_reading_semantic_threshold",
                      "rag_reading_min_score",
                      "aux_temperature", "aux_top_p", "aux_min_p",
@@ -605,6 +623,8 @@ class AgentConfig:
                     "rag_reading_mode_enabled", "rag_reading_use_ann",
                     "rag_embed_background",
                     "rag_decision_use_core_sentences",
+                    "rag_wiki_two_stage",
+                    "rag_wiki_dream_enabled",
                     "rag_condense_use_core_sentences",
                     "rag_summary_use_core_sentences",
                     "rag_multi_decision_mode",
@@ -859,7 +879,30 @@ class AgentConfig:
         # RAG 检索模式归一：手改 config.json 写非法值时回退向量检索模式。
         if self.rag_mode not in ("vector", "fast", "decision", "wiki"):
             self.rag_mode = "vector"
+        try:
+            threshold = float(self.rag_chunk_semantic_threshold)
+        except (TypeError, ValueError):
+            threshold = 0.55
+        self.rag_chunk_semantic_threshold = min(0.55, max(0.15, threshold))
         self.rag_wiki_dir = str(self.rag_wiki_dir or "")
+        self.rag_wiki_two_stage = bool(self.rag_wiki_two_stage)
+        try:
+            self.rag_wiki_refine_delay_seconds = max(
+                0.0, float(self.rag_wiki_refine_delay_seconds))
+        except (TypeError, ValueError):
+            self.rag_wiki_refine_delay_seconds = 2.0
+        self.rag_wiki_dream_enabled = bool(self.rag_wiki_dream_enabled)
+        try:
+            self.rag_wiki_dream_interval_hours = max(
+                0.0, float(self.rag_wiki_dream_interval_hours))
+        except (TypeError, ValueError):
+            self.rag_wiki_dream_interval_hours = 24.0
+        self.rag_wiki_refine_batch = max(
+            1, min(int(self.rag_wiki_refine_batch or 10), 50))
+        self.rag_wiki_dream_sample_size = max(
+            0, min(int(self.rag_wiki_dream_sample_size or 0), 50))
+        self.rag_wiki_dream_max_patches = max(
+            0, min(int(self.rag_wiki_dream_max_patches or 0), 50))
         # 决策判定模式参数归一：UI 只提供固定选项，非法值回退默认。
         if self.rag_decision_model_backend not in ("mlx-vlm", "valen",
                                                    "mlx-lm", "gguf"):

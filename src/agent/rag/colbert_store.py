@@ -1032,11 +1032,13 @@ _STORES: Dict[str, ColBertDocStore] = {}
 _STORES_LOCK = threading.RLock()
 
 
-def get_store_for_workspace(workspace: str, model_dir: str = ""
+def get_store_for_workspace(workspace: str, model_dir: str = "",
+                            state_dir: Optional[str] = None
                             ) -> ColBertDocStore:
-    """按 workspace 取（或创建）共享的 ColBertDocStore。"""
+    """按 workspace/state_dir 取共享 ColBertDocStore（分区用独立 state_dir）。"""
     base = os.path.abspath(os.path.expanduser(workspace or "."))
-    db_dir = os.path.join(base, _INDEX_SUBDIR)
+    index_root = state_dir or base
+    db_dir = os.path.join(index_root, _INDEX_SUBDIR)
     with _STORES_LOCK:
         store = _STORES.get(db_dir)
         if store is None:

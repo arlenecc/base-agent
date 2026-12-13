@@ -848,3 +848,23 @@ class TestEndToEndPipeline:
         assert len(results) >= 1
         combined = " ".join(r["text"] for r in results)
         assert "token" in combined.lower() or "Token" in combined
+
+def test_get_chunks_by_sources_limit_is_per_source(tmp_path):
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from conftest import FakeEmbeddingFunction
+    from agent.rag.vector_store import VectorStore
+
+    store = VectorStore(
+        persist_dir=str(tmp_path / "vectors"),
+        embedding_function=FakeEmbeddingFunction())
+    a, b = str(tmp_path / "a.md"), str(tmp_path / "b.md")
+    store.add_streaming(iter([
+        {"text": f"A{i} 关键内容。", "source": a, "chunk_index": i}
+        for i in range(3)
+    ] + [
+        {"text": f"B{i} 关键内容。", "source": b, "chunk_index": i}
+        for i in range(3)
+    ]))
+    out = store.get_chunks_by_sources([a, b], limit=1)
+    assert len(out[a]) == 1 and len(out[b]) == 1

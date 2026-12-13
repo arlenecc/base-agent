@@ -368,7 +368,8 @@ def test_build_and_store_digest_routes_by_mode(tmp_path):
     assert eng.get_book_summary("不存在") == ""
     # 入库内联摘要已生成（核心句方案），无需等空闲调度器
     assert eng.get_book_summary("auth") != ""
-    assert len(eng.get_chapter_summaries("auth")) == 2
+    # 文档级 H1 是标题而非章节，只有 ## OAuth2 是正文章节。
+    assert len(eng.get_chapter_summaries("auth")) == 1
 
 
 def test_build_and_store_digest_normal_mode_writes_documents_table(tmp_path):

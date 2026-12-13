@@ -50,6 +50,43 @@ def _is_chonkie_available() -> bool:
         return False
 
 
+def _adaptive_semantic_threshold(
+    text: str, embeddings: Any, requested: float,
+) -> float:
+    """按相邻句相似度分布自适应阈值，夹在 [0.15, requested]。
+
+    相似度低的相邻句更可能是语义低谷；取分布的第 25 百分位作为切点阈值。
+    编码器不可用/样本不足时退回 requested，不影响主流程。
+    """
+    base = max(0.15, min(0.55, float(requested or 0.55)))
+    try:
+        pattern = "|".join(re.escape(d) for d in _DELIM)
+        sentences = [s.strip() for s in re.split(pattern, text) if len(s.strip()) >= 8]
+        sentences = sentences[:120]
+        if len(sentences) < 5:
+            return base
+        if hasattr(embeddings, "embed_batch"):
+            vecs = embeddings.embed_batch(sentences)
+        elif hasattr(embeddings, "embed"):
+            vecs = [embeddings.embed(s) for s in sentences]
+        else:
+            return base
+        sims: List[float] = []
+        for a, b in zip(vecs, vecs[1:]):
+            va, vb = [float(x) for x in a], [float(x) for x in b]
+            na = sum(x * x for x in va) ** 0.5
+            nb = sum(x * x for x in vb) ** 0.5
+            if na and nb:
+                sims.append(sum(x * y for x, y in zip(va, vb)) / (na * nb))
+        if len(sims) < 4:
+            return base
+        ordered = sorted(sims)
+        p25 = ordered[max(0, len(ordered) // 4)]
+        return max(0.15, min(base, float(p25)))
+    except Exception:
+        return base
+
+
 def semantic_chunk_text(
     text: str,
     chunk_size: int = 1000,
@@ -57,6 +94,7 @@ def semantic_chunk_text(
     min_chunk_size: int = 100,
     overlap_percent: float = 0.05,
     embedding_function=None,
+    semantic_threshold: float = 0.55,
 ) -> Optional[List[str]]:
     """Split ``text`` into semantic chunks using chonkie's SemanticChunker.
 
@@ -71,6 +109,9 @@ def semantic_chunk_text(
         overlap_percent: Fraction of ``chunk_size`` used as overlap (0.05 =>
             50 tokens), preserving continuity across chunk boundaries.  Takes
             precedence over ``chunk_overlap``.
+        semantic_threshold: Upper-bound similarity threshold; actual threshold
+            is adapted from adjacent-sentence similarity distribution, floored
+            at 0.15.
         embedding_function: A callable ``embed_documents(list[str]) ->
             list[list[float]]``. When omitted, the shared nomic-embed-text
             singleton is used.
@@ -109,9 +150,11 @@ def semantic_chunk_text(
         # the isinstance check in SemanticChunker.__init__ will pass.  When it
         # fell back to ``object``, chonkie can't be imported anyway (handled
         # above by _is_chonkie_available), so this branch is defensive only.
+        threshold = _adaptive_semantic_threshold(
+            text, embeddings, semantic_threshold)
         chunker = SemanticChunker(
             embedding_model=embeddings,
-            threshold=0.7,          # lower => larger, more coherent groups
+            threshold=threshold,    # 默认 0.55，按相似度分布自适应，下限 0.15
             chunk_size=chunk_size,  # hard ceiling in tokens
             min_sentences_per_chunk=2,
             min_characters_per_sentence=20,
@@ -225,6 +268,24 @@ def _split_oversized(chunks: List[str], chunk_size: int) -> List[str]:
     for c in chunks:
         if estimate_tokens(c) <= chunk_size:
             out.append(c)
+            continue
+        # 先按句末边界组装；chonkie 在「相邻句高度相似」时可能把所有句子
+        # 并成一片，此时仍必须按句子边界切开，不能让单片突破预算。
+        sentences = [s.strip() for s in re.split(
+            r"(?<=[。！？；!?])|\.(?=\s|$)", c) if s.strip()]
+        if len(sentences) > 1:
+            packed: List[str] = []
+            buf = ""
+            for sentence in sentences:
+                candidate = (buf + sentence) if buf else sentence
+                if buf and estimate_tokens(candidate) > chunk_size:
+                    packed.append(buf)
+                    buf = sentence
+                else:
+                    buf = candidate
+            if buf:
+                packed.append(buf)
+            out.extend(packed)
             continue
         pieces = chunk_text(c, chunk_size, 0)
         out.extend(pieces or [c])

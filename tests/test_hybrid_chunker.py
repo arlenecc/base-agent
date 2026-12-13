@@ -158,3 +158,40 @@ def test_hybrid_empty_text(topic_ef):
 
     assert hybrid_chunk_text("", embedding_function=topic_ef) == []
     assert hybrid_chunk_text("   ", embedding_function=topic_ef) == []
+
+
+def test_hybrid_keeps_short_table_and_code_block_intact(topic_ef):
+    from agent.rag.hybrid_chunker import hybrid_chunk_text
+
+    table = "| 项目 | 数值 |\n| --- | --- |\n| A | 10 |\n| B | 20 |\n"
+    code = "```python\ndef demo():\n    return 42\n```\n"
+    text = "# 数据\n\n" + table + "\n" + ("正文说明。" * 20) + "\n\n" + code + ("补充。" * 20)
+    chunks = hybrid_chunk_text(text, chunk_size=300, embedding_function=topic_ef)
+    joined = "\n".join(chunks)
+    assert table.strip() in joined
+    assert code.strip() in joined
+    assert any(table.strip() in c for c in chunks)
+    assert any(code.strip() in c for c in chunks)
+
+
+def test_hybrid_groups_subsections_under_chapter(topic_ef):
+    from agent.rag.hybrid_chunker import hybrid_chunk_text
+
+    text = (
+        "# 第一章\n\n" + "概述。" * 20 + "\n\n"
+        + "## 1.1 背景\n\n" + "背景内容。" * 20 + "\n\n"
+        + "## 1.2 方法\n\n" + "方法内容。" * 20
+    )
+    chunks = hybrid_chunk_text(text, chunk_size=300, embedding_function=topic_ef)
+    assert chunks
+    assert chunks[0].startswith("# 第一章")
+    assert any("1.1 背景" in c for c in chunks)
+    assert any("1.2 方法" in c for c in chunks)
+
+
+def test_chunk_config_defaults_to_five_percent_overlap_and_threshold():
+    from agent.config import AgentConfig
+
+    cfg = AgentConfig()
+    assert cfg.rag_chunk_overlap_percent == 0.05
+    assert cfg.rag_chunk_semantic_threshold == 0.55
