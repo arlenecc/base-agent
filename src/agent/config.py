@@ -87,7 +87,7 @@ class AgentConfig:
     # L0 全文、回执中自带决策树与写入规则。L2/L3/L4 的磁盘数据与后台维护
     # 保持原行为，只是不再常驻注入。
     memory_system_enabled: bool = False
-    # 每 4 小时增量扫描 raw_sessions、抽取事实写入 memory graph 的后台任务。
+    # 每 4 小时增量扫描 raw_sessions、抽取记忆写入 memwiki 的后台任务。
     # 该任务独立运行，不依赖每轮对话抽取。
     memory_fact_extract_enabled: bool = True
     memory_fact_extract_interval_hours: int = 4
@@ -95,6 +95,15 @@ class AgentConfig:
     # 与当天事实）。默认关闭：实时抽取改由上面的 4h raw_sessions 日志扫描
     # 统一完成，避免对话过程中反复调用 LLM；需要实时沉淀时可手动开启。
     memory_turn_fact_extract_enabled: bool = False
+    # Wiki 式长期记忆：<workspace>/memwiki/ Markdown 词条 + SQLite FTS5 `memory`。
+    # 用户画像常驻注入，其余按需检索（≤5 条，相关性阈值过滤 + 打分融合）。
+    memwiki_enabled: bool = True
+    memwiki_dir: str = ""                   # 留空 = <workspace>/memwiki
+    memwiki_relevance_threshold: float = 0.35
+    memwiki_max_inject: int = 5
+    memwiki_archive_unused_days: float = 14.0
+    memwiki_dream_enabled: bool = True
+    memwiki_dream_interval_hours: float = 24.0
 
     # RAG settings
     # 切片大小，单位 = token。chunker.estimate_tokens 优先用生效 embedding 模型
@@ -571,7 +580,7 @@ class AgentConfig:
                    "rag_decision_coarse_k", "rag_decision_core_top",
                    "rag_decision_top_n",
                    "rag_wiki_refine_batch", "rag_wiki_dream_sample_size",
-                   "rag_wiki_dream_max_patches",
+                   "rag_wiki_dream_max_patches", "memwiki_max_inject",
                    "rsi_k", "rsi_auto_max_per_day",
                    "rsi_editor_max_iterations", "rsi_token_budget")
     _FLOAT_FIELDS = ("temperature", "top_p", "min_p", "repetition_penalty",
@@ -580,6 +589,9 @@ class AgentConfig:
                      "rag_chunk_overlap_percent", "rag_chunk_semantic_threshold",
                      "rag_wiki_refine_delay_seconds",
                      "rag_wiki_dream_interval_hours",
+                     "memwiki_relevance_threshold",
+                     "memwiki_archive_unused_days",
+                     "memwiki_dream_interval_hours",
                      "rag_reading_semantic_threshold",
                      "rag_reading_min_score",
                      "aux_temperature", "aux_top_p", "aux_min_p",
@@ -606,6 +618,7 @@ class AgentConfig:
                    "rag_mcp_scope", "rag_kg_strategy", "rag_kg_extractor",
                    "rag_reading_model_dir",
                    "rag_mode", "rag_wiki_dir", "rag_decision_model_backend",
+                   "memwiki_dir",
                    "rag_decision_model_path", "rag_partitions",
                    "rsi_mode")
     _BOOL_FIELDS = ("rag_rerank_enabled", "rag_auto_ingest", "always_confirm_code",
@@ -631,6 +644,7 @@ class AgentConfig:
                     "memory_system_enabled",
                     "memory_fact_extract_enabled",
                     "memory_turn_fact_extract_enabled",
+                    "memwiki_enabled", "memwiki_dream_enabled",
                     "trace_enabled")
 
     def __post_init__(self) -> None:
@@ -903,6 +917,26 @@ class AgentConfig:
             0, min(int(self.rag_wiki_dream_sample_size or 0), 50))
         self.rag_wiki_dream_max_patches = max(
             0, min(int(self.rag_wiki_dream_max_patches or 0), 50))
+        # Wiki 长期记忆参数归一
+        self.memwiki_enabled = bool(self.memwiki_enabled)
+        self.memwiki_dir = str(self.memwiki_dir or "")
+        self.memwiki_dream_enabled = bool(self.memwiki_dream_enabled)
+        try:
+            threshold = float(self.memwiki_relevance_threshold)
+        except (TypeError, ValueError):
+            threshold = 0.35
+        self.memwiki_relevance_threshold = min(0.95, max(0.0, threshold))
+        self.memwiki_max_inject = max(1, min(int(self.memwiki_max_inject or 5), 5))
+        try:
+            self.memwiki_archive_unused_days = max(
+                0.0, float(self.memwiki_archive_unused_days))
+        except (TypeError, ValueError):
+            self.memwiki_archive_unused_days = 14.0
+        try:
+            self.memwiki_dream_interval_hours = max(
+                0.0, float(self.memwiki_dream_interval_hours))
+        except (TypeError, ValueError):
+            self.memwiki_dream_interval_hours = 24.0
         # 决策判定模式参数归一：UI 只提供固定选项，非法值回退默认。
         if self.rag_decision_model_backend not in ("mlx-vlm", "valen",
                                                    "mlx-lm", "gguf"):

@@ -187,37 +187,47 @@ class WorkMemory:
         self._store.flush(force=force)
 
 
+def memwiki_root_from_path(path: str) -> str:
+    """由旧 long_memory.json 路径推导工作目录的 memwiki 子目录。
+
+    ``<workspace>/.agent/long_memory.json`` → ``<workspace>/memwiki``；
+    测试里的 ``<tmp>/lt.json`` → ``<tmp>/memwiki``。
+    """
+    import os
+    parent = os.path.dirname(os.path.abspath(path))
+    if os.path.basename(parent) == ".agent":
+        return os.path.join(os.path.dirname(parent), "memwiki")
+    return os.path.join(parent, "memwiki")
+
+
 class LongTermMemory:
-    """Knowledge-graph long-term memory backed by GraphMemoryStore.
+    """Wiki 式长期记忆：``<workspace>/memwiki/`` Markdown 词条 + FTS5 ``memory``。
 
-    Replaces the old flat fact-list with a structured graph of entities,
-    observations, and relations.  Observations are embedded via FastEmbed
-    (nomic-embed-text-v1.5-Q) and indexed in LanceDB for semantic recall.
-
-    The public API stays compatible with the old one (add / add_many /
-    search / all / clear) so callers that treat memory as a string list
-    keep working — each fact is stored as a single observation on a
-    generic "General" entity.  The graph CRUD methods are exposed via
-    the ``graph`` attribute (a GraphMemoryStore).
+    词条按 YAML Frontmatter + Markdown 正文组织，字段加权 BM25 检索；
+    支持 TTL / 遗忘 / 归档 / 提权与 Dreaming 整理。公开 API（add / add_many /
+    search / all / clear / snapshot / close）保持兼容，``graph`` 属性是建立在
+    memwiki 之上的旧图谱 API 适配层，数据统一落在同一套 wiki 索引中。
     """
 
     def __init__(self, path: str, embedding_model: str = "nomic-ai/nomic-embed-text-v1.5-Q"):
-        from .graph_memory import GraphMemoryStore
-        # path is like .../long_memory.json; the graph file is the same
-        # path but with .json → .graph.json so old flat-memory files are
-        # not clobbered.
-        # 用切片而不是 replace：路径中更早的位置若也含 ".json"（如
-        # /data.json/long_memory.json），replace 会把它们一起改掉，得到一个
-        # 错误的目录路径。
-        graph_path = path[:-5] + ".graph.json" if path.endswith(".json") else path + ".graph"
-        self._graph = GraphMemoryStore(path=graph_path, embedding_model=embedding_model)
+        from .memwiki.legacy import LegacyGraphAdapter
+        from .memwiki.store import MemWikiStore
+
+        self.path = path
+        self._store = MemWikiStore(memwiki_root_from_path(path))
+        self._graph = LegacyGraphAdapter(self._store)
         self._legacy_store = _JsonStore(path)
-        # Migrate old flat facts into the graph on first use.
+        # 一次性把旧扁平事实迁移成 memwiki 词条。
         self._migrate_legacy_facts()
 
     @property
-    def graph(self) -> "GraphMemoryStore":
-        """Direct access to the underlying knowledge-graph store."""
+    def store(self):
+        """底层 MemWikiStore（FTS5 检索与生命周期入口）。"""
+        return self._store
+
+    @property
+    def graph(self):
+        """旧知识图谱 API 的兼容适配层（底层为 memwiki 词条）。"""
         return self._graph
 
     def _migrate_legacy_facts(self) -> None:
@@ -225,44 +235,53 @@ class LongTermMemory:
         facts = self._legacy_store.get("facts")
         if not isinstance(facts, list) or not facts:
             return
-        # Only migrate facts not already in the graph.
-        existing = {o for e in self._graph.list_entities() for o in e.get("observations", [])}
-        new = [f for f in facts if f and f not in existing]
+        existing = {e["body"].strip() for e in self._store.all_entries()}
+        new = [f for f in facts if isinstance(f, str) and f.strip()
+               and f.strip() not in existing]
         if new:
             self._graph.add_observations("General", new)
-            logger.info("long_memory: migrated %d legacy facts into graph", len(new))
-        # Clear the old file so we don't re-migrate.
+            logger.info("long_memory: migrated %d legacy facts into memwiki", len(new))
         self._legacy_store.set("facts", [])
 
-    # -- compatible API (thin wrappers over the graph) --
+    # -- compatible API (thin wrappers over memwiki) --
 
     def add(self, fact: str) -> None:
-        """Add a single fact as an observation on the General entity."""
-        self._graph.add_observations("General", [fact])
+        """Add a single fact as an observation on the General memwiki entry."""
+        self.add_many([fact])
 
     def add_many(self, facts: List[str]) -> None:
-        """Add many facts as observations on the General entity."""
-        self._graph.add_observations("General", facts)
+        """Add many facts as observations on the General memwiki entry."""
+        valid = [f.strip() for f in (facts or [])
+                 if isinstance(f, str) and f.strip()]
+        if valid:
+            self._graph.add_observations("General", valid)
 
     def all(self) -> List[str]:
-        """Return all observations across all entities (flat list, legacy)."""
-        out = []
+        """Return all active memories (flat list, legacy insertion order)."""
+        out: List[str] = []
         for e in self._graph.list_entities():
             out.extend(e.get("observations", []))
+        for e in self._store.all_entries():
+            if e["type"] == "legacy_entity":
+                continue
+            lines = [ln.strip() for ln in e["body"].strip().splitlines()
+                     if ln.strip() and not ln.lstrip().startswith("#")]
+            if lines:
+                out.append("\n".join(lines))
         return out
 
     def search(self, query: str, top_k: int = 8) -> List[str]:
-        """Semantic search over observations. Returns observation texts."""
-        results = self._graph.search(query, top_k=top_k)
-        return [r["text"] for r in results]
+        """FTS5 BM25 search over memwiki; returns Markdown原文."""
+        return [r["text"] for r in self._store.search(query, top_k=top_k)]
 
     def clear(self) -> None:
-        self._graph.clear()
+        self._store.clear()
 
     def close(self) -> None:
-        self._graph.close()
+        # 释放 memwiki 缓存的 SQLite 连接，避免 _rebuild_agent() 泄漏连接。
+        self._store.close()
 
-    # -- snapshot for prompt injection --
+    # -- snapshot for prompt injection / debug --
 
     def snapshot(self, max_items: int = 10) -> str:
         """Compact text digest for prompt injection."""

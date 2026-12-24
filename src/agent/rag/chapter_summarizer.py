@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -89,6 +90,39 @@ _BOOK_SYSTEM = (
     "请综合生成一段 100-300 字的**全书摘要**（整体主题、结构与核心内容脉络）。\n"
     "要求：输出纯文本摘要本体，不要前言、标题或客套话。"
 )
+
+# 全书摘要噪声过滤：章节摘要里常混入版权页、出版信息、公众号水印、网址，
+# 以及 OCR 断句产生的问句/残句。这些不是书籍内容，不应进入全书摘要。
+_PLACEHOLDER_MARKS = ("正文较短", "正文过短", "无正文", "（正文", "(正文")
+_BOOK_NOISE_RE = re.compile(
+    r"isbn|版权|出版发行|出版社|印刷|开本|印张|字数|版次|印次|定价|"
+    r"许可证|著作权|更多新书|公众号|首发|扫码|微信|http|www\.|\.com|"
+    r"责任编辑|出品人|地址：|邮政编码|电话|装订",
+    re.IGNORECASE,
+)
+# 整句都是「……什么？/……吗？」式设问，或过短的断句残片，多为 OCR 噪声。
+_QUESTION_NOISE_RE = re.compile(r"[？?]$")
+
+
+def _is_placeholder_summary(text: str) -> bool:
+    """True if the summary is an '（正文较短）' style placeholder."""
+    return any(mark in (text or "") for mark in _PLACEHOLDER_MARKS)
+
+
+def _clean_summary_sentences(summary: str) -> str:
+    """Drop copyright/watermark/question-noise sentences from a summary."""
+    kept = []
+    for sentence in re.split(r"[\n。！？!?]+", summary or ""):
+        s = sentence.strip(" ；;，,、:：\"'“”‘’()（）")
+        if not s:
+            continue
+        if _BOOK_NOISE_RE.search(s):
+            continue
+        if len(s) < 6:  # OCR 残片，如「的约翰」「2$」「所以…」
+            continue
+        kept.append(s)
+    return "。".join(kept)
+
 
 # 状态文件名（位于 {workspace}/rag/ 下，与 manifest.json 同级）。
 _STATE_FILENAME = "chapter_summaries.json"
@@ -757,13 +791,25 @@ class ChapterSummaryScheduler:
         max_chars: int = 300,
     ) -> str:
         """覆盖式全书摘要：先列全目录，再轮询各章摘一句，避免只覆盖前几章。"""
-        records = [r for r in (chapter_summaries or [])
-                   if isinstance(r, dict) and (r.get("title") or r.get("summary"))]
+        # 过滤占位符 / skipped / 纯噪声记录——它们既不该进目录行也不该进正文。
+        records = []
+        for r in (chapter_summaries or []):
+            if not isinstance(r, dict):
+                continue
+            if r.get("skipped") == "empty":
+                continue
+            title = str(r.get("title") or "").strip()
+            summary = str(r.get("summary") or "").strip()
+            if not title or not summary or _is_placeholder_summary(summary):
+                continue
+            cleaned = _clean_summary_sentences(summary)
+            if not cleaned:
+                continue
+            records.append({"title": title, "summary": summary, "clean": cleaned})
         if not records:
             return ""
         cap = max(60, int(max_chars or 300))
-        titles = [str(r.get("title") or f"第{i + 1}章")
-                  for i, r in enumerate(records)]
+        titles = [str(r["title"]) for r in records]
         title_budget = max(20, cap // 2)
         title_line = "目录：" + "；".join(titles)
         if len(title_line) > title_budget:
@@ -775,13 +821,19 @@ class ChapterSummaryScheduler:
         per_chapter = max(10, min(40, remaining // max(1, len(records))))
         for _round in range(2):
             for record in records:
-                title = str(record.get("title") or "章节").strip()
-                summary = str(record.get("summary") or "").strip()
-                if not summary or record.get("skipped") == "empty":
-                    continue
+                title = str(record["title"]).strip()
                 snippet = ChapterSummaryScheduler._core_summary(
-                    summary, per_chapter, top_n=2).replace("\n", " ")
-                if not snippet:
+                    record["clean"], per_chapter, top_n=2).replace("\n", " ")
+                # 章节摘要常以「标题：正文」开头（旧版产物），去掉与标题重复的
+                # 前缀，避免全书摘要里出现「X：X：……」。
+                title_key = re.sub(r"[\s\d.、:：]+", "", title)
+                for sep in ("：", ":"):
+                    if sep in snippet:
+                        head = snippet.split(sep, 1)[0]
+                        if re.sub(r"[\s\d.、:：]+", "", head) == title_key:
+                            snippet = snippet.split(sep, 1)[1].strip()
+                            break
+                if not snippet or re.sub(r"[\s\d.、:：]+", "", snippet) == title_key:
                     continue
                 line = f"{title}：{snippet}"
                 used = sum(len(x) + 1 for x in out)

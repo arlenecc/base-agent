@@ -1,11 +1,14 @@
-"""Knowledge-graph memory tool.
+"""Wiki 式长期记忆工具（long_memory 门面）。
 
-WorkMemory 仍是内部键值存储（供 checkpoint / 自动事实使用），但不再作为
-模型可直接调用的工具暴露。
+记忆以 Markdown 词条存放在 ``<workspace>/memwiki/``，由 SQLite FTS5 表
+``memory`` 做字段加权 BM25 检索；命中后返回对应 Markdown 原文供模型参考。
 
-LongTermMemory is now a knowledge graph (entities + relations + observations)
-backed by GraphMemoryStore with LanceDB semantic search.  The graph is exposed
-to the agent via ``long_memory`` (graph/search).
+``long_memory`` 的 op：
+  只读：search / read / list / profile / status
+  写：write / archive / forget / restore / consolidate / clear
+  兼容：graph（旧图谱 CRUD，底层同样是 memwiki 词条）
+
+兼容别名 ``memory_search`` → op=search，``memory_graph`` → op=graph。
 """
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ import threading
 from typing import Any, Dict, List
 
 from ..config import AgentConfig
-from ..memory import LongTermMemory, WorkMemory
+from ..memory import LongTermMemory, WorkMemory, memwiki_root_from_path
 from .base import (
     Tool, ToolRegistry, ToolResult, _FanoutTool, raise_if_cancelled,
 )
@@ -27,41 +30,25 @@ logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Singleton WorkMemory — avoids atexit-handler accumulation.
-#
-# Each WorkMemory wraps a _JsonStore that registers an atexit flush closure
-# on construction.  If we created a new instance on every call, each tool
-# invocation would append one more closure to the atexit registry, growing
-# without bound for the lifetime of the process (memory leak).  The instance
-# is cached per workspace path on the module level so it survives registry
-# rebuilds (work memory data must persist across "应用配置" anyway).
 # ---------------------------------------------------------------------------
 
 _work_memory_by_path: "collections.OrderedDict" = collections.OrderedDict()
 _work_memory_lock = threading.Lock()
-# 缓存上限：GUI 固定一个 workspace 时永远只命中第 1 条；但测试套件每个
-# 用例用唯一 tmp_path，无上限的缓存会把数百个 WorkMemory（各持一份 JSON
-# 内存副本）驻留整个进程生命周期。按最近使用淘汰，超限时把最久未用的那
-# 份先 flush 再丢弃（避免丢防抖窗口里的未落盘写入）。
 _WORK_MEMORY_CACHE_MAX = 8
 
 
 def _work_memory(config: AgentConfig) -> WorkMemory:
     path = os.path.join(config.workspace, ".agent", "work_memory.json")
-    # move_to_end 与锁内的 popitem 同为 OrderedDict 变更操作，必须同锁：
-    # 旧实现在锁外 move_to_end，与另一个线程的淘汰路径并发修改 →
-    # RuntimeError（dict changed size during iteration 一类）或条目错乱。
     with _work_memory_lock:
         wm = _work_memory_by_path.get(path)
         if wm is not None:
-            _work_memory_by_path.move_to_end(path)   # 最近使用
+            _work_memory_by_path.move_to_end(path)
             return wm
         wm = WorkMemory(path=path)
         _work_memory_by_path[path] = wm
         if len(_work_memory_by_path) > _WORK_MEMORY_CACHE_MAX:
             _old_path, old_wm = _work_memory_by_path.popitem(last=False)
             try:
-                # force=True：绕过 0.5s 防抖间隔，把窗口里的写入真正落盘
-                # 再丢弃（旧实现漏传 force，淘汰即丢数据）。
                 old_wm.flush(force=True)
             except Exception:  # pragma: no cover - best-effort
                 pass
@@ -69,16 +56,16 @@ def _work_memory(config: AgentConfig) -> WorkMemory:
 
 
 # ---------------------------------------------------------------------------
-# Singleton LongTermMemory — avoids leaking ONNX/LanceDB resources.
-#
-# Each LongTermMemory wraps a GraphMemoryStore that lazily loads a FastEmbed
-# ONNX model (~137MB).  If we created a new instance on every call, every
-# tool invocation and every fact extraction would leak ~137MB of C++ heap
-# that Python GC can't reclaim promptly.  The singleton is cached on the
-# ToolRegistry so shutdown() can release it.
+# Singleton LongTermMemory — 缓存到 ToolRegistry，shutdown() 可回收。
 # ---------------------------------------------------------------------------
 
 _LONG_MEMORY_SINGLETON_ATTR = "_long_memory_instance"
+
+
+def _memwiki_root(config: AgentConfig) -> str:
+    configured = str(getattr(config, "memwiki_dir", "") or "").strip()
+    return configured or memwiki_root_from_path(
+        os.path.join(config.workspace, ".agent", "long_memory.json"))
 
 
 def _get_long_memory(registry: "ToolRegistry", config: AgentConfig) -> LongTermMemory:
@@ -86,100 +73,281 @@ def _get_long_memory(registry: "ToolRegistry", config: AgentConfig) -> LongTermM
     existing = getattr(registry, _LONG_MEMORY_SINGLETON_ATTR, None)
     if existing is not None:
         return existing
-    # 首次创建是重活（懒加载 ~137MB ONNX + LanceDB 连接），agent 线程与 UI
-    # 线程可能并发首次调用：不加锁会各建一个实例，后写者覆盖属性，先建的
-    # 连接/模型泄漏且 shutdown() 收不回。与 _work_memory 相同的双重检查模式。
     with registry._singleton_lock:
         existing = getattr(registry, _LONG_MEMORY_SINGLETON_ATTR, None)
         if existing is not None:
             return existing
-        emb = getattr(config, "rag_embedding_model", "nomic-ai/nomic-embed-text-v1.5-Q")
         lm = LongTermMemory(
             path=os.path.join(config.workspace, ".agent", "long_memory.json"),
-            embedding_model=emb,
+            embedding_model=getattr(config, "rag_embedding_model", ""),
         )
         setattr(registry, _LONG_MEMORY_SINGLETON_ATTR, lm)
         return lm
 
 
 def _long_memory(config: AgentConfig) -> LongTermMemory:
-    """Deprecated: creates an UNMANAGED LongTermMemory (caller must close()).
-
-    保留仅为兼容旧调用方；正常路径一律用 ``_get_long_memory``——单例才能被
-    ``ToolRegistry.shutdown()`` 回收（每个漏 close 的实例泄漏 ~137MB ONNX）。
-    """
-    # 只警告一次：agent.py 的 _system_prompt 每轮都调这个函数，旧实现每次
-    # 一条 warning，日志直接被洪水刷掉。
+    """Deprecated: creates an UNMANAGED LongTermMemory (caller must close())."""
     global _long_memory_warned
     if not _long_memory_warned:
         _long_memory_warned = True
         logger.warning("tools.memory._long_memory is deprecated; use _get_long_memory")
-    emb = getattr(config, "rag_embedding_model", "nomic-ai/nomic-embed-text-v1.5-Q")
     return LongTermMemory(
         path=os.path.join(config.workspace, ".agent", "long_memory.json"),
-        embedding_model=emb,
+        embedding_model=getattr(config, "rag_embedding_model", ""),
     )
 
 
 _long_memory_warned = False
-
-# 工具输出体积兜底：与 mcp_client 的 _cap_output 同策略（200K + 截断标记）。
 _MAX_TOOL_OUTPUT_CHARS = 200_000
 
 
 def _cap_output(text: str) -> str:
-    """把工具输出钳到 _MAX_TOOL_OUTPUT_CHARS，超长部分截断并明确标注。"""
     if len(text) <= _MAX_TOOL_OUTPUT_CHARS:
         return text
     return (text[:_MAX_TOOL_OUTPUT_CHARS]
             + f"\n… [输出超过 {_MAX_TOOL_OUTPUT_CHARS} 字符，已截断]")
 
 
+def _ok(payload: Any) -> ToolResult:
+    return ToolResult(True, output=_cap_output(
+        json.dumps(payload, ensure_ascii=False)))
+
+
 # ---------------------------------------------------------------------------
-# Knowledge-graph CRUD tool
+# Read-only wiki ops
+# ---------------------------------------------------------------------------
+
+
+class MemWikiSearchTool(Tool):
+    name = "memory_search_wiki"
+    description = "FTS5 bm25 加权检索记忆 wiki，返回 Markdown 原文。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, query: str = "", top_k: int = 5,
+            include_archived: bool = True, user: str = "",
+            scope: str = "", types: Any = None, **kwargs) -> ToolResult:
+        query = (query or "").strip()
+        if not query:
+            return ToolResult(False, error="请提供要回忆的内容（query）")
+        try:
+            top_k = max(1, min(int(top_k or 5), 20))
+        except (TypeError, ValueError):
+            top_k = 5
+        lm = _get_long_memory(self.registry, self.config)
+        hits = lm.store.search(
+            query, top_k=top_k, include_archived=bool(include_archived),
+            user=user or None, scope=scope or None, types=types)
+        out = []
+        for h in hits:
+            out.append({
+                "file_path": h["file_path"], "title": h["title"],
+                "tags": h["tags"], "links": h["links"],
+                "status": h["status"], "type": h["type"],
+                "scope": h["scope"], "user": h["user"],
+                "score": round(h["score"], 4),
+                "known_at": h["known_at"], "effective_at": h["effective_at"],
+                "expires_at": h["expires_at"], "usage_count": h["usage_count"],
+                "text": h["text"],
+            })
+        return _ok(out)
+
+
+class MemWikiReadTool(Tool):
+    name = "memory_read"
+    description = "按 file_path 读取记忆 wiki 的 Markdown 原文。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, file_path: str = "", **kwargs) -> ToolResult:
+        file_path = (file_path or "").strip()
+        if not file_path:
+            return ToolResult(False, error="op 'read' requires 'file_path'")
+        entry = _get_long_memory(self.registry, self.config).store.get_entry(file_path)
+        if entry is None:
+            return ToolResult(False, error=f"not found: {file_path}")
+        return ToolResult(True, output=_cap_output(entry["text"]))
+
+
+class MemWikiListTool(Tool):
+    name = "memory_list"
+    description = "列出记忆 wiki 词条（紧凑元数据）。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, status: str = "", type: str = "",
+            limit: int = 100, profile_only: bool = False,
+            **kwargs) -> ToolResult:
+        store = _get_long_memory(self.registry, self.config).store
+        entries = (store.profile_entries() if profile_only else
+                   store.all_entries(include_forgotten=True))
+        out = []
+        for e in entries:
+            if status and e["status"] != status:
+                continue
+            if type and e["type"] != type:
+                continue
+            out.append({
+                "file_path": e["file_path"], "title": e["title"],
+                "tags": e["tags"], "type": e["type"], "scope": e["scope"],
+                "user": e["user"], "status": e["status"],
+                "known_at": e["known_at"], "effective_at": e["effective_at"],
+                "expires_at": e["expires_at"], "usage_count": e["usage_count"],
+                "boost": e["boost"],
+            })
+        try:
+            limit = max(1, min(int(limit or 100), 200))
+        except (TypeError, ValueError):
+            limit = 100
+        return _ok(out[:limit])
+
+
+class MemWikiStatusTool(Tool):
+    name = "memory_status"
+    description = "返回记忆 wiki 的统计信息。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, **kwargs) -> ToolResult:
+        return _ok(_get_long_memory(self.registry, self.config).store.stats())
+
+
+class MemWikiLintTool(Tool):
+    name = "memory_lint"
+    description = "记忆 wiki 质量校验（frontmatter/双时间轴/状态标签/敏感信息）。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, **kwargs) -> ToolResult:
+        from ..memwiki.quality import lint_memwiki
+        return _ok(lint_memwiki(
+            _get_long_memory(self.registry, self.config).store))
+
+
+# ---------------------------------------------------------------------------
+# Write / lifecycle wiki ops
+# ---------------------------------------------------------------------------
+
+
+class MemWikiWriteTool(Tool):
+    name = "memory_write"
+    description = "写入或更新一条记忆 wiki 词条（YAML Frontmatter + Markdown）。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, title: str = "", body: str = "", tags: Any = None,
+            aliases: Any = None, links: Any = None, type: str = "fact",
+            scope: str = "general", user: str = "global", importance: int = 3,
+            ttl_days: Any = None, known_at: str = "", effective_at: str = "",
+            expires_at: str = "", status: str = "active", source: str = "",
+            file_path: str = "", **kwargs) -> ToolResult:
+        title = (title or "").strip()
+        body = (body or "").strip()
+        if not title or not body:
+            return ToolResult(False, error="op 'write' requires 'title' and 'body'")
+        store = _get_long_memory(self.registry, self.config).store
+        rel = store.write_entry({
+            "title": title, "body": body, "tags": tags or [],
+            "aliases": aliases or [], "links": links or [],
+            "type": type, "scope": scope, "user": user,
+            "importance": importance, "ttl_days": ttl_days,
+            "known_at": known_at, "effective_at": effective_at,
+            "expires_at": expires_at, "status": status, "source": source,
+        }, rel=file_path or None)
+        return _ok({"file_path": rel, "written": True})
+
+
+class MemWikiLifecycleTool(Tool):
+    name = "memory_lifecycle"
+    description = "记忆归档、遗忘、恢复、Dreaming 整理与清空。"
+    parameters = {"type": "object", "properties": {}}
+
+    config: AgentConfig
+    registry: ToolRegistry
+
+    def bind(self, config: AgentConfig, registry: ToolRegistry) -> None:
+        self.config = config
+        self.registry = registry
+
+    def run(self, op: str = "", file_path: str = "", force: bool = False,
+            **kwargs) -> ToolResult:
+        store = _get_long_memory(self.registry, self.config).store
+        if op in ("archive", "forget", "restore"):
+            entry = store.get_entry(file_path)
+            if entry is None:
+                return ToolResult(False, error=f"not found: {file_path}")
+            from ..memwiki.dream import _set_status
+            from ..memwiki.store import STATUS_ACTIVE, STATUS_ARCHIVED, STATUS_FORGOTTEN
+            target = {
+                "archive": STATUS_ARCHIVED, "forget": STATUS_FORGOTTEN,
+                "restore": STATUS_ACTIVE,
+            }[op]
+            _set_status(store, entry, target)
+            return _ok({"file_path": file_path, "status": target})
+        if op == "consolidate":
+            from ..memwiki.dream import dream_consolidate
+            cfg = self.config
+            stats = dream_consolidate(
+                store,
+                enabled=bool(getattr(cfg, "memwiki_dream_enabled", True)),
+                interval_hours=float(getattr(cfg, "memwiki_dream_interval_hours", 24.0)),
+                archive_unused_days=float(getattr(cfg, "memwiki_archive_unused_days", 14.0)),
+                force=bool(force),
+            )
+            return _ok(stats)
+        if op == "clear":
+            removed = store.clear()
+            return _ok({"cleared": removed})
+        return ToolResult(False, error=f"unknown lifecycle op: {op}")
+
+
+# ---------------------------------------------------------------------------
+# Legacy graph CRUD (backed by memwiki)
 # ---------------------------------------------------------------------------
 
 
 class MemoryGraphTool(Tool):
-    """CRUD operations on the long-term knowledge graph.
+    """Compatibility graph CRUD over memwiki entries."""
 
-    Operations:
-      - create_entity:  create/merge an entity (args: name, type?, observations?)
-      - delete_entity:  remove an entity and its relations (arg: name)
-      - add_observations: add facts to an entity (args: name, observations)
-      - create_relation: create a directed edge (args: source, target, label)
-      - list_entities:  list all entities (no extra args)
-      - get_entity:     get one entity's full record (arg: name)
-      - snapshot:       compact digest for the prompt (no extra args)
-      - clear:          wipe the entire graph
-    """
     name = "memory_graph"
-    description = (
-        "Long-term knowledge graph CRUD. op: create_entity(name,type?,observations?), "
-        "delete_entity(name), add_observations(name,observations), "
-        "create_relation(source,target,label), list_entities, get_entity(name), "
-        "snapshot, clear."
-    )
-    parameters = {
-        "type": "object",
-        "properties": {
-            "op": {
-                "type": "string",
-                "enum": [
-                    "create_entity", "delete_entity", "add_observations",
-                    "create_relation", "list_entities", "get_entity",
-                    "snapshot", "clear",
-                ],
-            },
-            "name": {"type": "string"},
-            "entity_type": {"type": "string", "description": "person/project/concept/tool/place/other"},
-            "observations": {"type": "array", "items": {"type": "string"}},
-            "source": {"type": "string"},
-            "target": {"type": "string"},
-            "label": {"type": "string"},
-        },
-        "required": ["op"],
-    }
+    description = "Legacy knowledge-graph CRUD backed by memwiki."
+    parameters = {"type": "object", "properties": {}}
 
     config: AgentConfig
     registry: ToolRegistry
@@ -189,11 +357,6 @@ class MemoryGraphTool(Tool):
         self.registry = registry
 
     def should_confirm(self, args: Dict[str, Any]) -> bool:
-        """clear / delete_entity 破坏整个图谱或整块记忆，必须弹确认。
-
-        默认策略只看 ``destructive`` 类属性；这两个 op 与文件读写无关，
-        旧实现不弹确认，模型一次误调用（或幻觉参数）就清空长期记忆。
-        """
         return str((args or {}).get("op", "")).strip().lower() in (
             "clear", "delete_entity",
         )
@@ -201,23 +364,19 @@ class MemoryGraphTool(Tool):
     def run(self, op: str, name: str = "", entity_type: str = "",
             observations: List[str] = None, source: str = "",
             target: str = "", label: str = "") -> ToolResult:
-        lm = _get_long_memory(self.registry, self.config)
-        g = lm.graph
+        g = _get_long_memory(self.registry, self.config).graph
         if op == "create_entity":
             if not name:
                 return ToolResult(False, error="op 'create_entity' requires 'name'")
-            e = g.create_entity(name, entity_type=entity_type, observations=observations or [])
-            return ToolResult(True, output=json.dumps(e, ensure_ascii=False))
+            return _ok(g.create_entity(name, entity_type=entity_type,
+                                       observations=observations or []))
         if op == "delete_entity":
             if not name:
                 return ToolResult(False, error="op 'delete_entity' requires 'name'")
-            ok = g.delete_entity(name)
-            return ToolResult(True, output="deleted" if ok else "not found")
+            return ToolResult(True, output="deleted" if g.delete_entity(name) else "not found")
         if op == "add_observations":
             if not name or not observations:
                 return ToolResult(False, error="op 'add_observations' requires 'name' and 'observations'")
-            # observations 必须是字符串列表：模型传字符串时旧实现按字符迭代，
-            # 生成几十条逐字符 observation 污染图谱。
             if isinstance(observations, str) or not isinstance(observations, (list, tuple)):
                 return ToolResult(
                     False,
@@ -227,18 +386,14 @@ class MemoryGraphTool(Tool):
             observations = [str(o) for o in observations if o and str(o).strip()]
             if not observations:
                 return ToolResult(False, error="'observations' has no non-empty entry")
-            added = g.add_observations(name, observations)
-            return ToolResult(True, output=f"added {added} observation(s)")
+            return ToolResult(True, output=f"added {g.add_observations(name, observations)} observation(s)")
         if op == "create_relation":
             if not source or not target or not label:
                 return ToolResult(False, error="op 'create_relation' requires 'source', 'target', 'label'")
-            ok = g.create_relation(source, target, label)
-            return ToolResult(True, output="created" if ok else "duplicate or invalid")
+            return ToolResult(True, output="created" if g.create_relation(source, target, label)
+                              else "duplicate or invalid")
         if op == "list_entities":
             entities = g.list_entities()
-            # Compact: name + type + observation count.
-            # 图谱可能积累数百实体，全量塞进上下文会挤掉真正要处理的内容；
-            # 截断并提示用 get_entity 精确查询。
             _MAX_LIST = 200
             summary = [
                 f"{e['name']} ({e.get('type','?')}) [{len(e.get('observations',[]))} obs]"
@@ -252,14 +407,10 @@ class MemoryGraphTool(Tool):
             if not name:
                 return ToolResult(False, error="op 'get_entity' requires 'name'")
             e = g.get_entity(name)
-            # 单个实体的 observations 是累积写入的，几十次 add 后可达数十 KB，
-            # 直接全量返回会把上下文撑爆。按条数 + 总长双重截断。
             if isinstance(e, dict) and isinstance(e.get("observations"), list):
-                _MAX_OBS = 50
-                _MAX_OBS_CHARS = 4000
                 kept, used = [], 0
                 for o in e["observations"]:
-                    if len(kept) >= _MAX_OBS or used >= _MAX_OBS_CHARS:
+                    if len(kept) >= 50 or used >= 4000:
                         break
                     s = str(o)
                     if len(s) > 400:
@@ -274,34 +425,18 @@ class MemoryGraphTool(Tool):
             return ToolResult(True, output=_cap_output(
                 json.dumps(e, ensure_ascii=False)) if e else "not found")
         if op == "snapshot":
-            snap = g.snapshot(max_items=10)
-            return ToolResult(True, output=snap or "(empty)")
+            return ToolResult(True, output=g.snapshot(max_items=10) or "(empty)")
         if op == "clear":
             g.clear()
             return ToolResult(True, output="cleared")
         return ToolResult(False, error=f"unknown op: {op}")
 
 
-# ---------------------------------------------------------------------------
-# Semantic search tool
-# ---------------------------------------------------------------------------
-
-
 class MemorySearchTool(Tool):
-    """Semantic search over long-term memory observations."""
+    """Legacy alias for wiki search (returns Markdown原文)."""
     name = "memory_search"
-    description = "Semantic search over long-term memory observations. Returns matching facts with entity and relevance score."
-    parameters = {
-        "type": "object",
-        "properties": {
-            "query": {
-                "type": "string",
-                "description": "What to recall — use the user's own natural phrasing; never translate or transliterate",
-            },
-            "top_k": {"type": "integer", "default": 5},
-        },
-        "required": ["query"],
-    }
+    description = "FTS5 weighted search over memwiki."
+    parameters = {"type": "object", "properties": {}}
 
     config: AgentConfig
     registry: ToolRegistry
@@ -310,94 +445,126 @@ class MemorySearchTool(Tool):
         self.config = config
         self.registry = registry
 
-    def run(self, query: str, top_k: int = 5) -> ToolResult:
-        # 模型可能传 null 或超大 top_k：None 会让 embed 失败，大 top_k 会把
-        # 全部观察灌进上下文。归一化 + 钳制（与 rag_search 一致）。
-        query = (query or "").strip()
-        if not query:
-            return ToolResult(False, error="请提供要回忆的内容（query）")
-        try:
-            top_k = int(top_k)
-        except (TypeError, ValueError):
-            top_k = 5
-        top_k = max(1, min(top_k, 20))
-        lm = _get_long_memory(self.registry, self.config)
-        results = lm.graph.search(query, top_k=top_k)
-        # 统一体积兜底：单个观察可达数十 KB，20 条巨块全塞进上下文会挤爆
-        # 窗口（与 mcp_client 的 200K 策略一致）。
-        return ToolResult(True, output=_cap_output(json.dumps(results, ensure_ascii=False)))
+    def run(self, query: str, top_k: int = 5, **kwargs) -> ToolResult:
+        sub = MemWikiSearchTool()
+        sub.bind(self.config, self.registry)
+        return sub.run(query=query, top_k=top_k)
+
+
+# ---------------------------------------------------------------------------
+# Unified long_memory facade
+# ---------------------------------------------------------------------------
+
+_WIKI_ACTIONS = (
+    "create_entity", "delete_entity", "add_observations",
+    "create_relation", "list_entities", "get_entity", "snapshot", "clear",
+)
 
 
 class LongMemoryTool(_FanoutTool):
-    """长期记忆统一门面：op 分发到 graph（知识图谱 CRUD）与 search（语义召回）。
+    """长期记忆统一门面：基于 memwiki 的 Wiki 组织、BM25 检索与生命周期。
 
-    ``memory_graph`` 内部还有自己的子操作（create_entity / delete_entity /
-    add_observations / create_relation / list_entities / get_entity / snapshot /
-    clear），合并后由 ``action`` 参数承载；``memory_search`` 直接是 op=search。
+    只读 op 可并发；写 op 由 dispatcher 白名单排除。
     """
 
-    # 只读 search 可并发；graph 写 op 由 dispatcher 的逐 op 白名单排除。
     parallel_safe = True
-
     name = "long_memory"
     description = (
-        "Long-term memory: op 'graph' for knowledge-graph CRUD, 'search' for "
-        "semantic recall.\n"
-        "- op=graph, action=create_entity(name, entity_type?, observations?)\n"
-        "  action=delete_entity(name) | add_observations(name, observations)\n"
-        "  action=create_relation(source, target, label)\n"
-        "  action=list_entities | get_entity(name) | snapshot | clear\n"
-        "- op=search, query=…, top_k? : semantic recall over observations"
+        "Wiki memory (<workspace>/memwiki + FTS5 `memory`, weights [0,10,5,3,1]). "
+        "search(query,top_k?,include_archived?,user?,scope?,types?) returns Markdown; "
+        "read(file_path); list(status?,type?,limit?,profile_only?); profile; status; lint; "
+        "write(title,body,tags?,aliases?,links?,type?,scope?,user?,importance?,"
+        "ttl_days?,known_at?,effective_at?,expires_at?,file_path?); "
+        "archive/forget/restore(file_path); consolidate(force?); clear; "
+        "graph(action=...) legacy CRUD."
     )
     parameters = {
         "type": "object",
         "properties": {
-            "op": {"type": "string", "enum": ["graph", "search"]},
-            "action": {
-                "type": "string",
-                "enum": [
-                    "create_entity", "delete_entity", "add_observations",
-                    "create_relation", "list_entities", "get_entity",
-                    "snapshot", "clear",
-                ],
-                "description": "graph 专用：create_entity/delete_entity/add_observations/create_relation/list_entities/get_entity/snapshot/clear",
-            },
-            "name": {"type": "string"},
-            "entity_type": {"type": "string", "description": "person/project/concept/tool/place/other"},
-            "observations": {"type": "array", "items": {"type": "string"}},
+            "op": {"type": "string", "enum": [
+                "search", "read", "list", "profile", "status", "lint",
+                "write", "archive", "forget", "restore",
+                "consolidate", "clear", "graph",
+            ]},
+            "query": {"type": "string"},
+            "top_k": {"type": "integer", "default": 5},
+            "include_archived": {"type": "boolean", "default": True},
+            "user": {"type": "string"},
+            "scope": {"type": "string"},
+            "types": {"type": "array", "items": {"type": "string"}},
+            "file_path": {"type": "string"},
+            "status": {"type": "string"},
+            "type": {"type": "string"},
+            "limit": {"type": "integer", "default": 100},
+            "profile_only": {"type": "boolean", "default": False},
+            "title": {"type": "string"},
+            "body": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "aliases": {"type": "array", "items": {"type": "string"}},
+            "links": {"type": "array", "items": {"type": "string"}},
+            "importance": {"type": "integer", "default": 3},
+            "ttl_days": {"type": "number"},
+            "known_at": {"type": "string"},
+            "effective_at": {"type": "string"},
+            "expires_at": {"type": "string"},
             "source": {"type": "string"},
+            "force": {"type": "boolean", "default": False},
+            "action": {"type": "string", "enum": list(_WIKI_ACTIONS)},
+            "name": {"type": "string"},
+            "entity_type": {"type": "string"},
+            "observations": {"type": "array", "items": {"type": "string"}},
             "target": {"type": "string"},
             "label": {"type": "string"},
-            "query": {"type": "string", "description": "search 专用：要回忆的内容（用用户原始措辞）"},
-            "top_k": {"type": "integer", "default": 5},
         },
         "required": ["op"],
     }
 
-    # op 级参数隔离：graph 用 action/name/…，search 用 query/top_k，互不混用。
     _op_params = {
+        "search": {"query", "top_k", "include_archived", "user", "scope", "types"},
+        "read": {"file_path"},
+        "list": {"status", "type", "limit", "profile_only"},
+        "profile": {"limit"},
+        "status": set(),
+        "lint": set(),
+        "write": {"title", "body", "tags", "aliases", "links", "type", "scope",
+                  "user", "importance", "ttl_days", "known_at", "effective_at",
+                  "expires_at", "status", "source", "file_path"},
+        "archive": {"file_path"},
+        "forget": {"file_path"},
+        "restore": {"file_path"},
+        "consolidate": {"force"},
+        "clear": set(),
         "graph": {"action", "name", "entity_type", "observations",
                   "source", "target", "label"},
-        "search": {"query", "top_k"},
     }
-    # 合并前 memory_graph 自己的 op 值（clear/create_entity/…）现在都是
-    # long_memory 的 action。历史 SOP / 模型若误用旧值，给出可自纠的提示。
     _legacy_op_hints = dict.fromkeys(
-        ("create_entity", "delete_entity", "add_observations",
-         "create_relation", "list_entities", "get_entity", "snapshot", "clear"),
+        _WIKI_ACTIONS,
         "这是合并前 memory_graph 的 op 值；现在请用 long_memory(op='graph', "
         "action=<该值>)。",
     )
 
     def __init__(self):
+        lifecycle = MemWikiLifecycleTool()
         self._sub_tools = {
+            "search": MemWikiSearchTool(),
+            "read": MemWikiReadTool(),
+            "list": MemWikiListTool(),
+            "profile": MemWikiListTool(),
+            "status": MemWikiStatusTool(),
+            "lint": MemWikiLintTool(),
+            "write": MemWikiWriteTool(),
+            "archive": lifecycle,
+            "forget": lifecycle,
+            "restore": lifecycle,
+            "consolidate": lifecycle,
+            "clear": lifecycle,
             "graph": MemoryGraphTool(),
-            "search": MemorySearchTool(),
         }
 
     def should_confirm(self, args: Dict[str, Any]) -> bool:
-        # 保留 memory_graph 的破坏性确认：清空图谱 / 删实体不可逆。
         op = str((args or {}).get("op", "") or "").strip().lower()
+        if op == "clear":
+            return True
         if op == "graph":
             action = str((args or {}).get("action", "") or "").strip().lower()
             return action in ("clear", "delete_entity")
@@ -412,8 +579,13 @@ class LongMemoryTool(_FanoutTool):
         err = self._validate_params(op, kwargs)
         if err is not None:
             return err
+        if op == "profile":
+            return sub.run(profile_only=True, limit=kwargs.get("limit", 20))
+        if op in ("archive", "forget", "restore", "consolidate", "clear"):
+            return sub.run(op=op, file_path=kwargs.get("file_path", ""),
+                           force=kwargs.get("force", False))
         if op == "graph":
-            return self._sub_tools["graph"].run(
+            return sub.run(
                 str(kwargs.get("action", "") or "").strip().lower(),
                 name=kwargs.get("name", ""),
                 entity_type=kwargs.get("entity_type", ""),
@@ -422,6 +594,7 @@ class LongMemoryTool(_FanoutTool):
                 target=kwargs.get("target", ""),
                 label=kwargs.get("label", ""),
             )
-        # op == "search"
-        return self._sub_tools["search"].run(
-            str(kwargs.get("query", "") or ""), top_k=kwargs.get("top_k", 5))
+        # search / read / list / profile / status / lint / write
+        allowed = self._op_params.get(op, set())
+        params = {k: v for k, v in kwargs.items() if k in allowed}
+        return sub.run(**params)

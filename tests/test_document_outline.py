@@ -382,3 +382,105 @@ def test_markdown_heading_inside_fence_is_not_chapter():
 """
     titles = [c.title for c in extract_chapters(text)]
     assert titles == ["真实章节", "另一章"]
+
+
+# ---------------------------------------------------------------------------
+# 目录块伪章节（OCR/PDF 目录页被标成标题）
+# ---------------------------------------------------------------------------
+
+TOC_AS_MARKDOWN = """# 目录页标记
+
+# 1 亲情教育
+# 2 率先垂范
+# 3 平等沟通
+
+前言之后的正文从这里开始，讲家教的根本道理，内容比较充实和完整。
+
+# 1 亲情教育
+亲情是人类感情的精华，孔子提倡孝悌，家庭因此安宁和睦，社会也安定团结。这一段是真正的正文内容。
+
+# 2 率先垂范
+父母以身作则，行而无言，孩子自然会效仿。这也是实实在在的正文段落。
+
+# 3 平等沟通
+与孩子平等交流是教子的良方，这一段同样有足够多的正文内容供摘要使用。
+"""
+
+
+def test_toc_entries_marked_as_headings_are_skipped():
+    """目录页被误标成 `#` 标题时，空正文且同名带正文的目录项应被跳过。"""
+    chapters = extract_chapters(TOC_AS_MARKDOWN)
+    # 目录里的三条空项不应出现在结果；正文里的三条应保留。
+    counts = {}
+    for c in chapters:
+        counts[c.title] = counts.get(c.title, 0) + 1
+    assert counts.get("1 亲情教育") == 1
+    assert counts.get("2 率先垂范") == 1
+    assert counts.get("3 平等沟通") == 1
+    # 保留的那条必须带正文
+    by_title = {c.title: c for c in chapters}
+    assert "亲情是人类感情的精华" in by_title["1 亲情教育"].text
+
+
+def test_real_empty_chapter_not_dropped():
+    """只出现一次、确实无正文的章节（封面/分隔页）不能被当成目录项误删。"""
+    text = """# 封面
+
+# 第一章
+
+这是第一章的正文，内容足够充实完整，不会被误判为目录条目。
+"""
+    titles = [c.title for c in extract_chapters(text)]
+    assert "封面" in titles  # 空章节保留，由摘要层跳过
+    assert "第一章" in titles
+
+
+def test_trailing_pageno_cleaned_from_titles():
+    """目录标题尾部页码/点线应被清洗，章号保留。"""
+    text = """# 第一章 → 45
+第一章的正文内容足够充实完整在这里。
+
+# (二) 社会经济发展奠定了物质基础⋯ ・・・6
+第二条的正文内容足够充实完整在这里。
+"""
+    titles = [c.title for c in extract_chapters(text)]
+    assert any(t == "第一章" for t in titles)
+    assert not any("45" in t for t in titles)
+    assert any(t == "(二) 社会经济发展奠定了物质基础" for t in titles)
+
+
+def test_ad_and_pinyin_titles_filtered():
+    """公众号水印、拼音串标题不应进入目录。"""
+    from agent.rag.document_outline import _is_noise_title
+    assert _is_noise_title("【更多新书公众号首发：njdy668】")
+    assert _is_noise_title("Gei Kongzi Xue Zuo Jiazhang")
+    assert not _is_noise_title("INTRODUCTION TO GENERATIVE AI")
+    assert not _is_noise_title("第一章 引言")
+
+
+def test_outline_quality_reflects_noise():
+    """质量分应随噪声/空标题占比下降。"""
+    from agent.rag.document_outline import Chapter, assess_outline_quality
+    clean = [Chapter(1, f"第{i}章", "正文内容足够充实完整。") for i in range(10)]
+    noisy = clean[:5] + [Chapter(1, "", "") for _ in range(5)]
+    assert assess_outline_quality(clean) > 0.9
+    assert assess_outline_quality(noisy) < 0.7
+    assert assess_outline_quality([]) == 0.0
+
+
+def test_distinct_chapters_with_short_body_are_kept():
+    """标题不同、正文较短的真实章节不应因目录规则被误删。"""
+    text = """# 甲
+
+短句。
+
+# 乙
+
+短句。
+
+# 丙
+
+短句。
+"""
+    titles = [c.title for c in extract_chapters(text)]
+    assert titles == ["甲", "乙", "丙"]

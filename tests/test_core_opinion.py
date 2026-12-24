@@ -25,6 +25,22 @@ def _make_doc(n: int = 80) -> str:
     return "".join(parts)
 
 
+def test_noise_sentences_are_filtered_but_facts_kept():
+    """OCR 设问/残片不应进入核心句；数字与约束句必须保留。"""
+    doc = (
+        "这本书讨论家庭教育的核心方法，主张以身作则并且平等沟通。"
+        "谁必须往上走一层？"
+        "因此，"
+        "其下属机构中"
+        "第3章明确指出必须优先保证数据质量，误差不得超过0.4。"
+        + "".join(f"第{i}节讲述家庭沟通的一般原则与方法。" for i in range(40))
+    )
+    core = extract_core_opinion_sentences(doc)
+    assert not any("往上走一层" in s for s in core)
+    assert not any(s.strip() in ("因此", "其下属机构中") for s in core)
+    assert any("0.4" in s for s in core)  # 数字事实句保真
+
+
 def test_extract_fuses_two_methods_and_keeps_document_order():
     doc = _make_doc(120)
     core = extract_core_opinion_sentences(doc)

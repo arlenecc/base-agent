@@ -26,6 +26,8 @@ _WRITE_OPS = {
     "rag_tools": frozenset({"ingest", "delete", "index"}),
     "skill_tools": frozenset({"save", "delete"}),
     "plan": frozenset({"create", "patch", "append", "clear"}),
+    "long_memory": frozenset({"write", "archive", "forget", "restore",
+                              "consolidate", "clear"}),
 }
 _GRAPH_WRITE_ACTIONS = frozenset({
     "create_entity", "delete_entity", "add_observations",

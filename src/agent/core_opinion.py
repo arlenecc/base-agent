@@ -61,6 +61,11 @@ TEXTRANK_INIT_OPINION = 2.0
 TEXTRANK_INIT_NORMAL = 0.5
 
 _MIN_SENT_CHARS = 2
+# 核心句噪声：OCR 断句常产出「谁必须往上走一层？」「因此，」「2$」这类
+# 设问/残片，不是可摘要的实义观点句。过滤时保留数字/事实句（_fact_level>0），
+# 避免压缩把关键约束挤掉。
+_QUESTION_END_RE = re.compile(r"[？?]\s*$")
+_TRANSITION_STUB_RE = re.compile(r"^(?:因此|所以|于是|那么|从而|因而|总之|即)[，,、:：\s]*$")
 _SENT_SPLIT_RE = re.compile(r"[。！？；!?;]+|[.](?=\s|$)|[\n]{2,}")
 # 字符级 2-gram 前先去掉空白与标点，避免标点主导相似度。
 _CLEAN_RE = re.compile(
@@ -297,11 +302,37 @@ def _textrank_top(sentences: Sequence[str], top_n: int) -> List[int]:
     return sorted(indices[int(i)] for i in ranked)
 
 
+def _is_noise_sentence(sentence: str, *, drop_stub: bool = True) -> bool:
+    """OCR/讲稿断句噪声：设问句、过渡词残片、极短无事实残句。
+
+    数字句/约束句（_fact_level>0）一律保留，避免压缩丢掉关键事实。
+    ``drop_stub`` 控制是否丢弃极短残片：短文本里的「第一句」是合法句子，
+    因此仅在对长文本抽核心句时启用。
+    """
+    s = (sentence or "").strip()
+    if not s:
+        return True
+    clean = _clean(s)
+    # 设问句优先判定（「一层」等会被数字事实模式命中，但问句不是观点陈述）。
+    if _QUESTION_END_RE.search(s) and len(clean) <= 30:
+        return True
+    if _TRANSITION_STUB_RE.match(s):  # 「因此，」「所以，」
+        return True
+    if _fact_level(s) > 0:  # 数字/约束保真
+        return False
+    if drop_stub and len(clean) < 6:  # 「2$」「的约翰」等残片
+        return True
+    return False
+
+
 def _select_core_indices(text: str, top_n: int,
                          ) -> Tuple[List[str], List[int], List[float]]:
     """返回 (全部句子, 融合后的核心句下标, 启发式分数)。"""
-    sentences = [s for s in _split_sentences(text or "")
-                 if len(_clean(s)) >= _MIN_SENT_CHARS]
+    raw = text or ""
+    drop_stub = len(raw) >= 200  # 仅长文本丢弃极短残片，短文本句子照常保留
+    sentences = [s for s in _split_sentences(raw)
+                 if len(_clean(s)) >= _MIN_SENT_CHARS
+                 and not _is_noise_sentence(s, drop_stub=drop_stub)]
     if not sentences:
         return [], [], []
     scores = _heuristic_scores(sentences)

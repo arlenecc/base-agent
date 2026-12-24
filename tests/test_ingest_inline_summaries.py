@@ -143,6 +143,26 @@ def test_book_summary_skips_empty_chapter_records():
     assert "正文" in out and "关键事实 42" in out
 
 
+def test_book_summary_filters_placeholder_and_noise():
+    """占位符章节、版权页/水印/问句噪声不应进入全书摘要。"""
+    from agent.rag.chapter_summarizer import ChapterSummaryScheduler
+
+    records = [
+        {"idx": 0, "title": "封面", "summary": "封面（正文较短）"},
+        {"idx": 1, "title": "版权页",
+         "summary": "ISBN 978-7-100 版权所有 定价 32.00元 出版社印刷。"},
+        {"idx": 2, "title": "第一章 核心观点",
+         "summary": "第一章 核心观点：这本书主张知行合一，知是行的主意，行是知的功夫。"
+                    "谁必须往上走一层？"},
+    ]
+    out = ChapterSummaryScheduler._book_summary_from_chapters(records, 300)
+    assert "正文较短" not in out
+    assert "ISBN" not in out and "定价" not in out and "版权" not in out
+    assert "？" not in out
+    assert "第一章 核心观点：第一章 核心观点" not in out  # 去重前缀
+    assert "知行合一" in out
+
+
 def test_inline_summary_marks_empty_chapter(tmp_path):
     from agent.rag.chapter_summarizer import (
         build_book_summaries_inline, load_summaries_state)

@@ -116,10 +116,10 @@ SYSTEM_PROMPT_TAIL = """## 工具与检索
 - 日期/时间问题以用户消息里的 `# Current time` 为准；禁止用训练数据中的日期作答。
 - 纯寒暄/问候/闲聊只回一句文字，绝不调用任何工具（含 `rag_tools`/`long_memory`/`update_plan`），不建计划、不写记忆、不检索知识库；即使已加载知识库也不主动检索，误调报错不重试。
 - 自我认知/能力类（你是谁/你能做什么/有哪些功能）：直接回答，不查知识库、不查记忆。
-- 问知识库/记忆里有什么：必须分别调 `rag_tools(op="outline")` / `long_memory(op="search")`，以工具返回为准，空就如实说空；`# Today's facts`、工作记忆、对话历史只是上下文，不是知识库内容，禁止当作知识库回答。
+- 问知识库/记忆里有什么：必须分别调 `rag_tools(op="outline")` / `long_memory(op="list")`（或 `op="search"`），以工具返回为准，空就如实说空；`# Today's facts`、工作记忆、对话历史只是上下文，不是知识库内容，禁止当作知识库回答。
 - 写了具体目标就是任务，直接开做；绝不说「你没有给出具体任务」；只缺参数时用 `ask_user` 问那一个。
 - 依赖用户资料/文件的问题才查证：不必建计划/固化技能，但该调的工具照调。
-- 涉及用户本人/过往：先 `long_memory(op="search", query=...)`；只在有真实状态要记时才调记忆工具，一步任务的事实记 key_info。
+- 涉及用户本人/过往：长期记忆以 Wiki 词条存放在 `memwiki/`，自动检索结果见 `# Long-term memory`；需要细节时用 `long_memory(op="search", query=...)`（返回 Markdown 原文）或 `op="read", file_path=...`；只在有真实状态要记时才调 `op="write"`，一步任务的事实记 key_info。
 - 定时任务 → `schedule_tools(op="create", ...)`：触发方式与 kind/参数按工具 schema；创建前复述任务名/规则/内容，创建后告知下次执行时间。
 - `rag_tools` 仅在用户显式提到某文档/书名/查询词时调用：
   - 列文档 → `rag_tools(op="outline")` 不带参数。
@@ -134,7 +134,7 @@ SYSTEM_PROMPT_TAIL = """## 工具与检索
 - 搜索失败：换更具体的关键词，或用 `engines=["backup"]`/`["all"]` 重试一次；仍失败如实说明缺什么，不要反复空搜。
 
 ## 通用规则
-1. 破坏性最小；不可逆/危险操作先确认。路径相对工作区；`code_run`/`shell_run` 按风险分级，`rag_tools(op="ingest")`、长期记忆清空/删实体、外部 MCP 会请求确认。
+1. 破坏性最小；不可逆/危险操作先确认。路径相对工作区；`code_run`/`shell_run` 按风险分级，`rag_tools(op="ingest")`、长期记忆清空/删实体（`long_memory(op="clear")`）、外部 MCP 会请求确认。
 2. 复杂任务先 `skill_tools(op="semantic_search", query=...)`，无结果再 `skill_tools(op="search", query=...)`；命中就 `skill_tools(op="load", path=...)` 照做。
 3. 技能固化仅限多步、经用户引导/纠正、且全部完成的任务用 `skill_tools(op="save")`；小任务不固化。
 4. 语义检索 query 用用户原话自然语言，禁翻译/拼音/光杆关键词。
@@ -177,7 +177,9 @@ _MAX_DAILY_FACTS = 200          # 当天事实桶的持久化条数上限
 # _cap_resident_injection）。
 _INJECTION_DROP_ORDER = (
     "# L1 记忆索引更新",
+    "# Long-term memory",
     "# Today's facts",
+    "# User profile",
     "# Relevant skill",
     "# Work memory",
     "# Knowledge base",
@@ -247,7 +249,7 @@ _PARALLEL_SAFE_TOOLS = frozenset({
 _PARALLEL_SAFE_OPS = {
     "rag_tools": frozenset({"search", "outline", "status"}),
     "skill_tools": frozenset({"search", "semantic_search", "load"}),
-    "long_memory": frozenset({"search"}),
+    "long_memory": frozenset({"search", "read", "list", "profile", "status", "lint"}),
 }
 
 
@@ -1200,9 +1202,9 @@ class Agent:
         # 先让路：主对话可能刚结束、用户正在等下一轮首 token（本地后端 aux
         # 与主模型共用实例，抢锁还会冲 KV 缓存）。
         self._wait_for_idle()
-        """Best-effort: use the LLM to extract entities/relations/observations
-        from a conversation fragment and persist them to the knowledge
-        graph.  Runs on a daemon thread — any failure is logged and swallowed.
+        """Best-effort: use the LLM to extract durable memories from a
+        conversation fragment and persist them as memwiki Markdown entries
+        (SQLite FTS5 `memory`).  Runs on a daemon thread — failures swallowed.
 
         Concurrency: extraction uses a *dedicated* LLM client (its own
         ``httpx.Client``), never the agent's ``self.llm``.  The agent's
@@ -1216,63 +1218,46 @@ class Agent:
             # A previous extraction is still running; skip to avoid piling up.
             return False
         try:
-            from .graph_memory import extract_facts_via_llm
+            from .memwiki.extract import extract_conversation
+            from .tools.memory import _get_long_memory
             extract_llm = self._get_extract_llm()
             if extract_llm is None:
                 # 拿不到专用客户端就跳过：绝不与 agent 线程共用 httpx.Client。
                 self._log("[memory] 跳过事实抽取（无可用专用客户端）")
                 return False
+            store = _get_long_memory(self.tools, self.config).store
             try:
-                data = extract_facts_via_llm(extract_llm, conversation)
+                stats = extract_conversation(extract_llm, conversation, store)
             except Exception as e:
                 # 辅助模型调用失败（加载不良/上下文溢出等）→ 切主模型重试一次。
-                # 主模型实例与 aux 独立：本地主模型可安全复用（kv_group 隔离），
-                # 外部主模型用专用 client，均在 _get_extract_llm 兜底路径里。
                 if getattr(self, "_extract_source", "") == "aux":
                     self._log(
                         f"[memory] 辅助模型事实抽取失败（{e}），改用主模型隔离兜底重试")
                     fallback = self._extract_llm_main_fallback()
                     if fallback is None:
                         raise
-                    data = extract_facts_via_llm(fallback, conversation)
+                    stats = extract_conversation(fallback, conversation, store)
                 else:
                     raise
 
-            entities = data.get("entities", [])
-            relations = data.get("relations", [])
-            if not entities and not relations:
-                self._log("[memory] 本轮无可持久化事实（抽取为空或 LLM 返回空图）")
-                return False
-
-            from .tools.memory import _get_long_memory
-            lm = _get_long_memory(self.tools, self.config)
-            g = lm.graph
-            added = 0
-            # 收集本次抽取到的所有 observation（实体观察），同时用于
-            # 长期记忆（graph）与短期记忆（当天事实）两份写入。
-            all_observations: List[str] = []
-            for ent in entities:
-                name = ent.get("name", "").strip()
-                if not name:
-                    continue
-                obs = [o.strip() for o in ent.get("observations", []) if o and o.strip()]
-                if obs:
-                    g.add_observations(name, obs)
-                    added += len(obs)
-                    all_observations.extend(obs)
-                # 无有效证据的 observation 已在 extract_facts_via_llm 过滤；
-                # 空实体同样是未证实事实，不再仅凭 type 落库。
-            for rel in relations:
-                src = rel.get("source", "").strip()
-                tgt = rel.get("target", "").strip()
-                lbl = rel.get("label", "").strip()
-                if src and tgt and lbl:
-                    g.create_relation(src, tgt, lbl)
-            if added:
-                self._log(f"[memory] 抽取 {added} 条 observation + {len(relations)} 条 relation 存入长期记忆")
+            written = stats["created"] + stats["updated"] + stats["forgotten"]
+            if not written:
+                # 抽取器允许「什么都不输出」：LLM 已成功处理本批对话，只是没有
+                # 值得长期保留的记忆。返回 True 让 4h 周期任务推进游标，避免
+                # 对同一批无价值日志每 4 小时反复调 LLM。
+                self._log("[memory] 本轮无有效长期记忆（抽取为空/噪声被过滤，允许空输出）")
+                return True
+            self._log(
+                f"[memory] 抽取 {len(stats['created'])} 新增 / "
+                f"{len(stats['updated'])} 更新 / {len(stats['forgotten'])} 遗忘 → memwiki")
             # 同时追加到短期记忆（当天桶）：一次抽取，两份写入，避免重复抽取。
-            if all_observations:
-                self._append_daily_facts(all_observations)
+            daily = []
+            for rel in stats["created"] + stats["updated"]:
+                entry = store.get_entry(rel)
+                if entry:
+                    daily.append(f"{entry['title']}: {entry['body'].strip()[:200]}")
+            if daily:
+                self._append_daily_facts(daily)
             return True
         except Exception as e:  # pragma: no cover — best-effort
             self._log(f"[memory] 事实抽取失败: {e}")
@@ -2107,7 +2092,7 @@ class Agent:
         """异步 L4 蒸馏：不阻塞用户看到回复。
 
         产出三条去路，构成能力进化闭环：
-          facts/lessons → 知识图谱（``memory_search`` 可召回）
+          facts/lessons → memwiki（``long_memory(op="search")`` 可按 BM25 召回）
           skill         → ``workspace/skills/<name>/SKILL.md``（自动进向量索引）
 
         技能固化额外受门槛限制（``_skill_learning_eligible``）：只有创建计划
@@ -2157,10 +2142,17 @@ class Agent:
                     from .tools.memory import _get_long_memory
 
                     lm = _get_long_memory(self.tools, self.config)
-                    lm.graph.create_entity(
-                        "Experience", entity_type="distilled", observations=observations
-                    )
-                    self._log(f"[distill] 写入 {len(observations)} 条经验到知识图谱")
+                    for obs in observations:
+                        text = str(obs).strip()
+                        if not text:
+                            continue
+                        title = text.splitlines()[0][:60] or "经验教训"
+                        lm.store.write_entry({
+                            "title": title, "body": text, "type": "episode",
+                            "scope": "general", "tags": ["经验蒸馏"],
+                            "ttl_days": 21.0, "source": "l4-distill",
+                        })
+                    self._log(f"[distill] 写入 {len(observations)} 条经验到 memwiki")
                 sk = data.get("skill") or {}
                 if sk.get("name") and sk.get("summary"):
                     if not learn_ok:
@@ -2230,10 +2222,11 @@ class Agent:
             time.sleep(interval)
 
     def _run_periodic_fact_extraction(self) -> None:
-        """每 4 小时任务：增量扫描 raw_session（含归档 zip），抽取事实写入 graph。
+        """每 4 小时任务：增量扫描 raw_session（含归档 zip），抽取记忆写入 memwiki。
 
         抽取走 _extract_facts_sync 的完整链路（aux 优先、主模型 isolated 兜底、
-        失败切主模型重试）；仅日志提示，不弹框（后台 daemon 线程用户不在场）。
+        失败切主模型重试、对比已有记忆去重/消解矛盾、允许空输出）；仅日志提示，
+        不弹框（后台 daemon 线程用户不在场）。
         """
         from .memory_v2 import pending_fact_sessions, mark_fact_session_done
         layout = self._memory_layout
@@ -2286,6 +2279,26 @@ class Agent:
                         self._log(f"[memory] archive error: {e}")
                     return
                 try:
+                    # memwiki 定期 Dreaming 整理：遗忘过期、归档闲置、提权热点、
+                    # 抽检去重与消解矛盾（由 .memwiki-dream.json 限流）。
+                    if bool(getattr(self.config, "memwiki_enabled", True)):
+                        try:
+                            from .memwiki.dream import dream_consolidate
+                            from .tools.memory import _get_long_memory
+
+                            dream_stats = dream_consolidate(
+                                _get_long_memory(self.tools, self.config).store,
+                                enabled=bool(getattr(
+                                    self.config, "memwiki_dream_enabled", True)),
+                                interval_hours=float(getattr(
+                                    self.config, "memwiki_dream_interval_hours", 24.0)),
+                                archive_unused_days=float(getattr(
+                                    self.config, "memwiki_archive_unused_days", 14.0)),
+                            )
+                            if dream_stats.get("ran"):
+                                self._log(f"[memwiki] dreaming: {dream_stats}")
+                        except Exception as e:
+                            self._log(f"[memwiki] dreaming error: {e}")
                     aux = getattr(self, "aux_llm", None)
                     if aux is None:
                         # 辅助模型未加载：只归档，绝不隐式加载权重。
@@ -2980,6 +2993,23 @@ class Agent:
                         )
         except Exception:  # pragma: no cover
             pass
+        # Wiki 长期记忆：用户画像常驻注入，其余按需检索（≤5 条，相关性阈值过滤
+        # + 结构化过滤 + 打分融合），命中后返回对应 Markdown 原文供模型参考。
+        if bool(getattr(self.config, "memwiki_enabled", True)) and self.tools is not None:
+            try:
+                from .memwiki.retrieve import build_injection
+                from .tools.memory import _get_long_memory
+                lm = _get_long_memory(self.tools, self.config)
+                mem_ctx = build_injection(
+                    lm.store, self._last_user_text or "",
+                    max_items=int(getattr(self.config, "memwiki_max_inject", 5)),
+                    relevance_threshold=float(
+                        getattr(self.config, "memwiki_relevance_threshold", 0.35)),
+                )
+                if mem_ctx:
+                    parts.append(mem_ctx)
+            except Exception as e:  # pragma: no cover - 记忆检索失败不阻塞回复
+                self._log(f"[memwiki] 自动检索失败: {e}")
         return self._cap_resident_injection("\n\n".join(parts))
 
     def _cap_resident_injection(self, text: str) -> str:

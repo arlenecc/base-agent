@@ -1057,14 +1057,12 @@ class ToolRegistry:
                     _seen.add(id(_cand))
                     if hasattr(_cand, "_engine"):
                         _cand._engine = None
-        # Release the singleton LongTermMemory's GraphMemoryStore (LanceDB +
-        # FastEmbed ONNX model ~137MB).  Without this, each _rebuild_agent()
-        # call leaks the model loaded for the knowledge graph.
+        # Release the singleton LongTermMemory (memwiki-backed; close() releases
+        # the cached SQLite connection; no LanceDB/FastEmbed ONNX anymore).
         #
         # 必须持 _singleton_lock（RLock）：_get_long_memory / get_skill_retriever
         # 的懒初始化也走这把锁。旧实现裸清属性，与 agent 线程的懒初始化竞态：
-        # shutdown 清空后紧跟着一次新建 → 新实例不在任何缓存里，永不被 close
-        # （每次「应用配置」泄漏 ~137MB ONNX + LanceDB 连接）。
+        # shutdown 清空后紧跟着一次新建 → 新实例不在任何缓存里，永不被 close。
         from .memory import _LONG_MEMORY_SINGLETON_ATTR
         with self._singleton_lock:
             lm = getattr(self, _LONG_MEMORY_SINGLETON_ATTR, None)

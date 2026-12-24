@@ -956,7 +956,8 @@ def test_kernel_rollback_keeps_user_task_in_context():
     checked = 0
     for i, call in enumerate(llm.calls):
         # 后台事实抽取会借用同一 MockLLM，它不属于对话轮次，不检查其 user 消息。
-        if any("Extract knowledge-graph facts" in str(m.get("content") or "")
+        if any(("Extract knowledge-graph facts" in str(m.get("content") or "")
+                or "你是长期记忆抽取器" in str(m.get("content") or ""))
                for m in call["messages"]):
             continue
         checked += 1

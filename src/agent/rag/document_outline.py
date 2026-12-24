@@ -64,6 +64,31 @@ _NOISE_TITLES = {
     "copyright", "all rights reserved", "all right reserved", "isbn",
     "references", "references and citations", "img",
 }
+# 水印/广告标题：盗版电子书常在目录头插入公众号引流行，不是章节。
+_AD_TITLE_RE = re.compile(
+    r"更多新书|公众号|微信|首发|扫码|加群|交流群|电子版|PDF下载|www\.|http"
+    r"|出版发行| ISBN|版权所有|著作权人|责任编辑|出品人",
+    re.IGNORECASE,
+)
+# 短标题里出现「出版社」多为封面/OCR 残页，不是章节（真实章节不会叫这个）。
+_COVER_PUBLISHER_RE = re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩\d]?[^\s]{0,14}出版社$")
+# 拼音串标题：无中文、含小写、2+ 个短拉丁词（如「Gei Kongzi Xue Zuo」）。
+# 全大写英文标题（INTRODUCTION TO ...）不受影响。
+_PINYIN_TITLE_RE = re.compile(r"^[A-Z][a-z]{1,9}(?:\s+[A-Z]?[a-z]{1,9}){1,8}$")
+
+
+def _is_noise_title(line: str) -> bool:
+    """广告水印、拼音串等不应作为章节标题。"""
+    s = (line or "").strip()
+    if not s:
+        return True
+    if _AD_TITLE_RE.search(s):
+        return True
+    if _COVER_PUBLISHER_RE.match(s):
+        return True
+    if _PINYIN_TITLE_RE.match(s) and not re.search(r"[\u4e00-\u9fff]", s):
+        return True
+    return False
 
 # 「目录」标记本身（含带空格的变体），无论在哪个阶段都应跳过。
 _TOC_TITLE_NOISE = {"目录", "目 录", "目錄", "目 錄"}
@@ -150,8 +175,26 @@ def _find_headings(markdown: str) -> List[Tuple[int, str, int, int]]:
     return results
 
 
+# 目录块伪章节识别：OCR/PDF 转 Markdown 常把书的目录页也标成 `#` 标题，
+# 形成「连续空标题」；正文里同名标题会再次出现并带实质内容。若不加处理，
+# 目录条目会被当成正文章节，摘要产出大量「标题（正文较短）」占位符。
+# 判定：某标题正文极短（< _TOC_ENTRY_MAX_BODY），且规范化后同名标题在
+# 文档中另有出现且带实质正文 → 该条是目录项，跳过。
+_TOC_ENTRY_MAX_BODY = 24
+_TITLE_KEY_STRIP_RE = re.compile(r"[\s\d零一二三四五六七八九十百千〇()（）\[\]【】.、·:：\-—_~～'\"“”‘’]+")
+
+
+def _title_key(title: str) -> str:
+    """规范化标题用于目录项匹配：去序号、标点、空白，只留文字骨架。"""
+    return _TITLE_KEY_STRIP_RE.sub("", title or "").lower()
+
+
 def extract_chapters(markdown: str) -> List[Chapter]:
-    """Split Markdown into chapters at ``#`` heading boundaries."""
+    """Split Markdown into chapters at ``#`` heading boundaries.
+
+    目录页被误标成标题时（标题空正文 + 正文里同名标题重现），跳过这些
+    目录项，只保留带内容的正文章节，避免摘要层产出占位符。
+    """
     if not markdown or not markdown.strip():
         return []
 
@@ -172,13 +215,62 @@ def extract_chapters(markdown: str) -> List[Chapter]:
         first_body = markdown[headings[0][3]:headings[1][2]].strip()
         skip_first = h1_count == 1 and not first_body
 
+    # 先算每个标题的正文，并按标题骨架分组（用于识别目录项）。
+    bodies: List[str] = []
+    keys: List[str] = []
+    for i, (_level, title, _start, end) in enumerate(headings):
+        next_start = headings[i + 1][2] if i + 1 < len(headings) else len(markdown)
+        bodies.append(markdown[end:next_start].strip())
+        keys.append(_title_key(title))
+
+    # 目录项的两种形态：
+    #  (a) 空/极短正文，后面同名标题带实质正文重现；
+    #  (b) 目录块最后一项吸走了前言/分隔文本，正文稍长，但明显短于正文里
+    #      同名标题的实质内容（后者 ≥ 1.25 倍）。
+    # 仅当同名标题在**更靠后**的位置带实质正文时才判为目录项，避免误删
+    # 真实的短章节或只出现一次的空章节。
+    key_best: dict = {}  # key -> (idx, max_body_len)
+    for i, key in enumerate(keys):
+        if not key:
+            continue
+        cur = key_best.get(key)
+        if cur is None or len(bodies[i]) > cur[1]:
+            key_best[key] = (i, len(bodies[i]))
+
+    skip_idx = set()
+    for i, key in enumerate(keys):
+        if not key:
+            continue
+        best_i, best_len = key_best[key]
+        if best_i == i or best_len < _TOC_ENTRY_MAX_BODY:
+            continue  # 本条就是正文那条，或同名都无实质正文（真实空章）
+        if len(bodies[i]) < _TOC_ENTRY_MAX_BODY or \
+                (i < best_i and len(bodies[i]) * 1.25 < best_len):
+            skip_idx.add(i)
+
+    # 目录块末项边界：紧接在若干「被跳过的目录项」之后的标题，其正文其实是
+    # 目录与正文之间的前言/分隔文本，被误挂到末项上。若该标题在后面有同名
+    # 正文重现，把它也判为目录项（如目录「3 平等沟通」吸走前言段的情况）。
+    for i in range(1, len(headings)):
+        if i in skip_idx or not keys[i]:
+            continue
+        if (i - 1) in skip_idx and keys[i] in key_best and \
+                key_best[keys[i]][0] > i and \
+                key_best[keys[i]][1] >= _TOC_ENTRY_MAX_BODY:
+            skip_idx.add(i)
+
     for i, (level, title, _start, end) in enumerate(headings):
         if skip_first and i == 0:
             continue
-        next_start = headings[i + 1][2] if i + 1 < len(headings) else len(markdown)
-        body = markdown[end:next_start].strip()
-        if body or title:
-            chapters.append(Chapter(level, title, body))
+        if i in skip_idx:
+            continue
+        # 清洗尾部页码/点线；过滤广告水印与拼音串标题。
+        clean_title = _normalize_title(title)
+        if _is_noise_title(clean_title):
+            continue
+        body = bodies[i]
+        if body or clean_title:
+            chapters.append(Chapter(level, clean_title, body))
 
     return chapters
 
@@ -195,6 +287,8 @@ def _split_lines(text: str) -> List[str]:
 def _looks_like_title(line: str, *, in_toc: bool = False) -> bool:
     """True if a line looks like a standalone heading (short, no sentence end)."""
     if _HTML_NOISE_RE.match(line):
+        return False
+    if _is_noise_title(line):
         return False
     n = len(line)
     if n < 2 or n > 80:
@@ -231,16 +325,27 @@ def _looks_like_title(line: str, *, in_toc: bool = False) -> bool:
     return True
 
 
+# 目录条目尾部的页码/点线噪声：「…… 6」「・22」「→ 23」「.．12」等。
+# 只在标题末尾清除，且要求分隔符/点线在前，避免误删「第3章」里的章号。
+_TITLE_TRAILING_PAGENO_RE = re.compile(
+    r"[\s　…⋯·．.•・:：→／/～~|\-—]+\d{1,4}[\s　]*$"
+    r"|[\s　]+\d{1,4}[\s　]*$"
+)
+
+
 def _normalize_title(line: str) -> str:
     """Normalise a raw title line into a clean title.
 
-    Strips EPUB link wrappers (``[TITLE](#anchor)`` → ``TITLE``) and other
-    obvious wrappers, then collapses internal whitespace.
+    Strips EPUB link wrappers (``[TITLE](#anchor)`` → ``TITLE``), trailing
+    page-number/dot-leader noise (``第三章 ／ 45`` → ``第三章``), and then
+    collapses internal whitespace.
     """
     line = line.strip()
     m = _EPUB_LINK_RE.match(line)
     if m:
         line = m.group(1).strip()
+    # 去尾部页码：目录项常带「…… 12」「・22」等页码/点线。
+    line = _TITLE_TRAILING_PAGENO_RE.sub("", line).strip()
     line = re.sub(r"\s+", " ", line)
     return line
 
@@ -508,6 +613,28 @@ def build_toc(chapters: List[Chapter]) -> str:
     return "\n".join(lines)
 
 
+def assess_outline_quality(chapters: List[Chapter]) -> float:
+    """给目录结构打分（0.0–1.0）：噪声/空标题越多分越低。
+
+    用于让「目录质量」成为可观测、可筛选的信号（旧版 sqlite 有
+    outline_quality 列但从不写入）；调用方可据此决定是否需要重刷目录。
+    """
+    total = len(chapters)
+    if not total:
+        return 0.0
+    bad = 0
+    for c in chapters:
+        title = (c.title or "").strip()
+        if not title or title == "前言" and not (c.text or "").strip():
+            bad += 1
+        elif _is_noise_title(title) or _AD_TITLE_RE.search(title):
+            bad += 1
+        elif not (c.text or "").strip() and c.level > 0:
+            # 有标题但无正文：可能是目录残留或纯分隔页，轻度扣分。
+            bad += 0.5
+    return round(max(0.0, 1.0 - bad / total), 3)
+
+
 def build_digest(markdown: str) -> Tuple[str, List[Chapter]]:
     """Build the condensed digest (缩略版本) for a document.
 
@@ -521,6 +648,10 @@ def build_digest(markdown: str) -> Tuple[str, List[Chapter]]:
     chapters = extract_chapters(markdown)
     if not chapters:
         chapters = extract_chapters_plain(markdown)
+
+    quality = assess_outline_quality(chapters)
+    if quality < 0.5:
+        logger.info("目录质量偏低(%.2f, %d 章)，建议检查原文/OCR", quality, len(chapters))
 
     lines = ["# 目录\n", build_toc(chapters)]
     digest = "\n".join(lines)
