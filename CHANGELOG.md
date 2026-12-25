@@ -2,6 +2,75 @@
 
 ---
 
+## 2026-12-24 · 1.3.6 · 对齐打包版本号并补全变更日志
+
+> chore: `pyproject.toml` 与两个 `.spec` 的 `CFBundleShortVersionString` 统一对齐到 `1.3.6`
+
+- 修复版本号自 `1.2.18` 起与 git tag 脱节的问题（此前多次发版未同步打包元数据）
+- 补全 1.3.0～1.3.5 变更条目
+
+## 2026-12-24 · 1.3.5 · 重构长期记忆为 Wiki 模式
+
+> feat(memory): 完善提取/校验/抽检/检索闭环
+
+- 新增 `src/agent/memwiki/`：Markdown 词条 + SQLite FTS5 `memory` 表（`file_path,title,tags,links,body`），BM25 权重 `[0,10,5,3,1]`，jieba `QuerySegment` 入库 / `MixSegment` 查询
+- 抽取器对比已有记忆去重与消解矛盾，双时间轴 + TTL，过滤噪声与敏感信息，允许空输出
+- 新增 `quality.py` 质量校验与自动修复、`dream.py` 抽检/Dreaming 整理（遗忘/归档/提权/合并）
+- 检索阈值过滤 + `user/scope/type` 结构化过滤 + 相关性/新近度/重要性/使用率打分融合，画像常驻、≤5 条注入
+- 重构 `long_memory` 工具与 `LongTermMemory`，4h 周期抽取与 L4 蒸馏统一写 memwiki
+- 附带核心句/全书摘要噪声过滤改动
+
+## 2026-12-13 · 1.3.5 前置 · 完善 RAG Wiki 两阶段构建与多知识分区隔离
+
+> feat(rag): 草稿快速构建 + 后台全量精修、热点优先、Dreaming 与分区隔离
+
+- Wiki 两阶段：草稿快速构建 + 后台全量精修，支持按需热点优先
+- Dreaming：仅 final 条目抽查并合并回写，原子写入
+- 多知识分区：wiki 根/摘要/Fast-ColBERT/检索按分区隔离，索引扫描改 glob 避免串库
+- 检索：wiki FTS + chunk BM25 + source chunk 回填，结果带 partition
+- 切片：章节/标题优先、语义回退、表格代码块保护、5% 重叠
+- 质量：wiki_lint/schema/escalations 与索引一致性；性能：缓存节流、原子写、损坏状态备份
+
+## 2026-12-11 · 1.3.4 · 新增 Knowledge Wiki 检索模式与质量校验
+
+> feat(rag): Markdown 词条 + SQLite FTS5 BM25 加权检索
+
+- `rag_mode` 增加 `wiki`：新增 `wiki_index` / `wiki_quality`，词条构建、增量同步与冲突/超长/过期质检
+- RAG 工具在 wiki 模式直接注入词条原文并附原文气泡；索引构建辅助模型优先，主模型以隔离 KV 兜底
+- `config` 增加 `rag_wiki_dir`，UI 检索模式增加「wiki模式」；引入 `tools/knowledge-wiki` 参考实现
+
+## 2026-12-11 · 1.3.3 · harness 治理收敛 + 可观测与成本控制
+
+> feat: 晚注册工具缓存失效、子代理隔离、提示预算化与单轮 token 预算
+
+- MCP 晚注册工具双层缓存失效，下一轮即可见；委派子代理继承父 harness、只读父工作区，关闭 RSI/长期记忆并回传产物
+- 系统提示预算化装配，按 guardrails 优先级裁剪并硬性封顶；子进程环境变量脱敏、工具输出不可信信封、确认操作入 trace
+- RSI auto 改为 propose-only，落盘前校验安全不变量
+- 新增 `llm_step` 指标、提示/harness 指纹、trace 30 天保留与用量字段脱敏豁免
+- 单轮 `max_run_tokens` 预算停车 + 备用模型自动切换；会话快照保存/恢复回归验证；移除 `tools/harness2`
+
+## 2026-12-09 · 1.3.2 · 完善 harness 治理与评估闭环
+
+> feat: 可验证的 RSI 采纳门槛、硬性 harness 规则、trace 阶段与审计 UI
+
+- 新增可验证 RSI adoption gates、hard harness rules、trace stages、tool declarations
+- 增加审计 UI 与安全加固
+
+## 2026-12-08 · 1.3.1 · 加固 harness 运行时与治理
+
+> feat: 可取消工具执行、会话快照、RSI 效果追踪、trace 生命周期与 UI 生命周期安全
+
+- 工具执行可取消，会话快照保存/恢复
+- RSI effect tracking、trace 生命周期管理、UI 生命周期安全与工具边界加固
+
+## 2026-11-30 · 1.3.0 · 完善工具输出压缩统计行保留与 stderr 优先级
+
+> fix(tools): 压缩策略与错误呈现修正
+
+- SUMMARY 增补包管理器安装统计行（`Successfully installed` / `added N packages`），exit=0 激进压缩保留安装数量与耗时
+- 失败场景 stderr 专项预算预留（≤budget/2），保证 stderr 按行序排最后也不被挤掉
+- 负退出码映射信号名（SIGKILL/SIGTERM...），`render_error` 显式告知 killed；jest 失败用例详情保留
+
 ## 2026-10-27 · 调整：子批下限 2 → 4（防御性抬高地板）
 
 > 即使 RSS 软墙等异常降档路径仍触发 `force_down`，也不应把吞吐打到地板 2。
